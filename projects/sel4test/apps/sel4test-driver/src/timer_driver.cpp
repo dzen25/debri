@@ -502,6 +502,27 @@ int main(int argc, char *argv[]) {
     // видеть, иначе может счесть безопасным суспендить его посреди
     // инициализации железа.
     driver_state_init(PLAT_DRIVER_STATE_VADDR, 2, ipc->msg[BOOT_DRIVER_STATE_PRESENT]);
+    // issuse.txt №55 — слово живости root'а в ТОЙ ЖЕ странице, слот 0 (он
+    // не принадлежит ни одному драйверу). Читаем обычной загрузкой, без
+    // syscall'а: зависший root на IPC не ответил бы, а seL4_Call к нему
+    // повесил бы и нас. nullptr, если страницы нет — тогда механизм
+    // вырождается в прежнее поведение, и PM_WDOG кормится как раньше.
+    volatile seL4_Word *root_step_word = nullptr; // issuse.txt №9 — заполняется ниже
+    volatile seL4_Word *root_alive_word =
+        ipc->msg[BOOT_DRIVER_STATE_PRESENT]
+        ? (volatile seL4_Word *)(PLAT_DRIVER_STATE_VADDR
+                                 + (uintptr_t)DRIVER_STATE_ROOT_SLOT * DRIVER_STATE_SLOT_STRIDE
+                                 + (uintptr_t)DRIVER_STATE_WORD_ROOT_ALIVE * sizeof(seL4_Word))
+        : nullptr;
+    // issuse.txt №9 — метка "где сейчас root", в том же слоте. Нужна
+    // потому, что в наблюдённом цикле root переставал отвечать РАНЬШЕ,
+    // чем успевал напечатать хоть одну свою строку, и по логу не было
+    // видно вообще ничего.
+    if (root_alive_word != nullptr) {
+        root_step_word = (volatile seL4_Word *)(PLAT_DRIVER_STATE_VADDR
+                         + (uintptr_t)DRIVER_STATE_ROOT_SLOT * DRIVER_STATE_SLOT_STRIDE
+                         + (uintptr_t)DRIVER_STATE_WORD_ROOT_STEP * sizeof(seL4_Word));
+    }
     seL4_CPtr my_ep      = ipc->msg[BOOT_TIMER_EP];
     seL4_CPtr console_ep = ipc->msg[BOOT_CONSOLE_EP];
     seL4_CPtr irq_ep     = ipc->msg[BOOT_IRQ_EP]; // Фаза 4.5: настоящий IRQHandler физического таймера, не общий ни с кем
@@ -627,6 +648,17 @@ int main(int argc, char *argv[]) {
     uint64_t wd_tick_period_ticks = ((uint64_t)ROOT_WATCHDOG_TICK_PERIOD_MS * cntfrq) / 1000;
     uint64_t next_wd_tick_deadline = read_cntvct() + wd_tick_period_ticks;
 
+    // issuse.txt №55 — следим за живостью root'а. Счётчик монотонный,
+    // сравниваем со снимком: никакой зависимости от согласованности часов.
+    // ВЗВОДИТСЯ ТОЛЬКО ПОСЛЕ ПЕРВОГО ИЗМЕНЕНИЯ (root_alive_armed) — на
+    // загрузке root ещё не дошёл до своего watchdog-цикла, и считать это
+    // зависанием было бы ложным срабатыванием на каждом старте.
+    seL4_Word root_alive_seen = 0;
+    uint64_t  root_alive_at = read_cntvct();
+    bool      root_alive_armed = false;
+    bool      root_stall_reported = false;
+    const uint64_t root_alive_giveup_ticks = ((uint64_t)ROOT_ALIVE_GIVEUP_MS * cntfrq) / 1000;
+
     // Главный цикл обработки IPC-запросов
     while(1) {
         seL4_Word badge = 0;
@@ -657,7 +689,54 @@ int main(int argc, char *argv[]) {
             // перезагрузится раньше, чем JTAG успеет подключиться.
             // Ручной `reboot` (pm_watchdog_expire_now(), SYS_REBOOT
             // ниже) НЕ гейтится этим флагом, продолжает работать всегда.
-            if (WATCHDOG_AUTO_REBOOT_ENABLED) pm_watchdog_kick(PM_WDOG_TIMEOUT_MS);
+            // issuse.txt №55 — СЛЕПАЯ ЗОНА PM_WDOG ЗАКРЫТА.
+            // Сторож кормится только здесь, а значит ловил ровно один
+            // класс отказа: "ядро перестало исполнять код timer_driver".
+            // Зависание ВЫШЕ нас для него было невидимо — 2026-11-08 плата
+            // молчала 44 минуты, пока мы исправно взводили сторож. Теперь
+            // смотрим и на root: перестал обрабатывать свои тики дольше
+            // ROOT_ALIVE_GIVEUP_MS — кормить больше нельзя, пусть сторож
+            // поднимет плату. Порог взят с большим запасом (600 тиков),
+            // потому что ложное срабатывание рвёт длинные легитимные
+            // операции и хуже самого зависания.
+            bool root_stalled = false;
+            if (root_alive_word != nullptr) {
+                seL4_Word cur_alive = *root_alive_word;
+                if (cur_alive != root_alive_seen) {
+                    root_alive_seen = cur_alive;
+                    root_alive_at = read_cntvct();
+                    root_alive_armed = true;
+                    root_stall_reported = false;
+                } else if (root_alive_armed && (read_cntvct() - root_alive_at) >= root_alive_giveup_ticks) {
+                    root_stalled = true;
+                }
+            }
+            if (root_stalled && !root_stall_reported) {
+                root_stall_reported = true;
+                // Печатаем ДО того, как перестанем кормить: сторож ещё
+                // взведён, и у строки есть время дойти до консоли. Если
+                // uart_driver тоже мёртв и печать не вернётся — плату всё
+                // равно поднимет сторож, то есть исход тот же.
+                sys_puts(console_ep, "[TIMER] root не обрабатывает watchdog-тики дольше порога — прекращаю кормить PM_WDOG (issuse.txt №55).\n");
+                // issuse.txt №9 — и ГДЕ он встал. Без этой строки в логе
+                // не оставалось ничего: root блокировался до своей первой
+                // печати. Младшие биты — фаза (RootStep), старшие — номер
+                // syscall'а, если фаза ROOT_STEP_SYSCALL.
+                if (root_step_word != nullptr) {
+                    seL4_Word st = *root_step_word;
+                    sys_puthex32(console_ep, "[TIMER]   последний шаг root'а = ", (uint32_t)(st & 0xFFu));
+                    // Уточнение печатаем для ВСЕХ шагов, которые его несут, а
+                    // не только для ROOT_STEP_SYSCALL: в первом живом случае
+                    // шаг оказался подшагом балансировки, уточнение (кому
+                    // именно звонили) в метке было, а напечатать его было
+                    // нечем — пришлось бы гадать.
+                    if ((st >> ROOT_STEP_SYSCALL_SHIFT) != 0) {
+                        sys_puthex32(console_ep, "[TIMER]   уточнение (syscall / is_driver / pid) = ",
+                                     (uint32_t)(st >> ROOT_STEP_SYSCALL_SHIFT));
+                    }
+                }
+            }
+            if (WATCHDOG_AUTO_REBOOT_ENABLED && !root_stalled) pm_watchdog_kick(PM_WDOG_TIMEOUT_MS);
             if (LOG_TIMER) sys_puts(console_ep, "[TIMER] IRQ физического таймера пришёл\n");
 
             // Один компаратор, МНОГО независимых дедлайнов (см. rearm_timer()
@@ -838,6 +917,19 @@ int main(int argc, char *argv[]) {
             rearm_timer(pending_sleeps, MAX_PENDING_SLEEPS, heartbeat_enabled, next_heartbeat_deadline, root_watchdog_tick_ntfn != 0, next_wd_tick_deadline);
             seL4_SetMR(0, 0);
             seL4_Reply(seL4_MessageInfo_new(0, 0, 0, 1));
+        } else if (sys == SYS_GET_CLOCK_RATE) {
+            // Частота произвольного клока у прошивки. Заведено для
+            // gpio_driver: делитель I2C считается от core clock, а
+            // ходить в mailbox вторым процессом нельзя — регистры
+            // mailbox'а это один ресурс с единственной парой
+            // запрос/ответ, и два писателя перепутают ответы. Поэтому
+            // владелец фрейма (мы) отвечает за всех. См. комментарий у
+            // SYS_GET_CLOCK_RATE в common.h.
+            uint32_t hz = 0;
+            bool ok = mbox_clock_query(MBOX_TAG_GET_CLOCK_RATE, (uint32_t)seL4_GetMR(1), &hz);
+            seL4_SetMR(0, ok ? 1 : 0);
+            seL4_SetMR(1, hz);
+            seL4_Reply(seL4_MessageInfo_new(0, 0, 0, 2));
         } else if (sys == 10) { // SYS_CPUFREQ_GET (Фаза 7): заявленная/измеренная/мин/макс частота ARM
             uint32_t cur_hz = 0, measured_hz = 0;
             bool ok = g_cpufreq_available && mbox_clock_query(MBOX_TAG_GET_CLOCK_RATE, MBOX_CLOCK_ID_ARM, &cur_hz);
@@ -866,8 +958,16 @@ int main(int argc, char *argv[]) {
             // busy < 10%, обратно в high — при busy >= 30%. Полоса 10-30%
             // — мёртвая зона, не даёт дребезжать туда-сюда на границе.
             seL4_Word busy_pct = seL4_GetMR(1);
+            // issuse.txt №59 — MR2: "прямо сейчас идёт обмен с носителем".
+            // Признак активности шелла этого НЕ ВИДИТ: при копировании
+            // процессор простаивает, драйвер ждёт устройство, и губернатор
+            // честно уводил частоту на минимум посреди копии. Ввод-вывод
+            // перебивает решение безусловно — вниз уходим только когда и
+            // шелл молчит, и носители молчат.
+            seL4_Word io_active = (seL4_MessageInfo_get_length(info) >= 3) ? seL4_GetMR(2) : 0;
             if (g_cpufreq_available) {
                 bool want_low = g_cpufreq_is_low ? (busy_pct < 30) : (busy_pct < 10);
+                if (io_active) want_low = false;
                 if (want_low != g_cpufreq_is_low) {
                     uint32_t target = want_low ? g_cpufreq_min_hz : g_cpufreq_max_hz;
                     uint32_t actual = 0;

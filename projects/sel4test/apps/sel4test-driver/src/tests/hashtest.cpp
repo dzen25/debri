@@ -123,8 +123,8 @@ int main(int argc, char *argv[]) {
     uint64_t declared = 0;
     bool is_dir = false;
     {
-        my_strlcpy(env.shm + PATH_OFFSET, g_path, 128);
-        vfs_lock();
+        // issuse.txt №60 — путь пишется ТОЛЬКО под взятым мьютексом.
+        vfs_lock_with_path(env.shm + PATH_OFFSET, g_path, 128);
         seL4_SetMR(0, 128); // SYS_STAT
         seL4_Call(g_ep, seL4_MessageInfo_new(0, 0, 0, 1));
         int rc = (int)seL4_GetMR(0);
@@ -143,8 +143,8 @@ int main(int argc, char *argv[]) {
     uint64_t offset = 0;
     bool read_fail = false;
     while (1) {
-        my_strlcpy(env.shm + PATH_OFFSET, g_path, 128);
-        vfs_lock();
+        // issuse.txt №60 — путь пишется ТОЛЬКО под взятым мьютексом.
+        vfs_lock_with_path(env.shm + PATH_OFFSET, g_path, 128);
         seL4_SetMR(0, 119); // SYS_READ_FILE
         seL4_SetMR(1, (seL4_Word)offset);
         seL4_Call(g_ep, seL4_MessageInfo_new(0, 0, 0, 2));

@@ -42,6 +42,11 @@ static inline void driver_state_init(uintptr_t page_vaddr, seL4_Word is_driver, 
     g_driver_state_slot = (volatile seL4_Word *)(page_vaddr + (uintptr_t)is_driver * DRIVER_STATE_SLOT_STRIDE);
     g_driver_state_slot[DRIVER_STATE_WORD_PROGRESS] = 0;
     g_driver_state_slot[DRIVER_STATE_WORD_STEP] = 0;
+    // Обязательно: после аварийного пересоздания драйвера в странице
+    // осталось бы значение от прошлой жизни процесса, и root полез бы за
+    // капой в пустой слот — ровно тот дефект, из-за которого слово и
+    // появилось (см. common.h/DRIVER_STATE_WORD_REPLY_HELD).
+    g_driver_state_slot[DRIVER_STATE_WORD_REPLY_HELD] = 0;
     // Стартуем как BUSY: bring-up драйвера — это как раз тот случай, когда
     // трогать его Suspend'ом нельзя, а до первого seL4_Recv может пройти
     // немало времени (xHCI/EMMC/SDIO инициализация).
@@ -66,6 +71,26 @@ static inline void driver_state_busy(void)
 // ROOT_WATCHDOG_TICK_BADGE). Объявить шаг ПЕРЕД входом в него;
 // driver_state_progress() дёргать внутри длинных циклов ожидания.
 //
+// ПРО АТРИБУТЫ ПАМЯТИ (важно, 2026-11-08). Эта страница мапится
+// КЭШИРУЕМО с обеих сторон (см. g_driver_state_frame в main.cpp и
+// issuse.txt №41). Раньше она была "некэшируемой", что в этом ядре seL4
+// означает DEVICE_nGnRnE — строгий порядок относительно устройств; из-за
+// этого запись счётчика прогресса вставала за зависшей транзакцией xHCI и
+// уносила за собой большой замок ядра вместе со всей платой.
+// Барьеры здесь по-прежнему НЕ нужны, и вот почему:
+//   * согласованность кэшей между ядрами аппаратная (NORMAL +
+//     inner-shareable при SMP), так что обычная запись становится видна
+//     другому ядру сама, без обслуживания кэша;
+//   * единственное место, где важен ПОРЯДОК, — driver_state_parked()
+//     перед seL4_Recv: root не должен счесть драйвер припаркованным
+//     раньше времени. Но между этой записью и Recv драйвер не трогает
+//     железо вовсе, так что суспенд в этом промежутке безопасен — ровно
+//     поэтому PARKED и ставится непосредственно перед Recv. При
+//     DEVICE-отображении этот промежуток существовал точно так же;
+//   * рассогласование STEP и PROGRESS (root увидел новый счётчик со
+//     старым именем шага) стоит неверного ИМЕНИ шага в одной строке
+//     лога — на решения watchdog'а не влияет, он смотрит на счётчик.
+//
 // Разница между "занят" и "завис" не выводится из одного лишь факта
 // молчания: легитимная операция с железом может занимать секунды, а
 // сигнал живости драйвер шлёт, только вернувшись в свой Recv. Растущий
@@ -77,6 +102,14 @@ static inline void driver_state_progress(void)
     if (g_driver_state_slot) g_driver_state_slot[DRIVER_STATE_WORD_PROGRESS]++;
 }
 
+// Отметить РЕАЛЬНУЮ операцию с носителем (см.
+// common.h/DRIVER_STATE_WORD_IO). Ставить в единых точках, через которые
+// проходят чтение и запись, — не в циклах ожидания и не в главном цикле.
+static inline void driver_state_io_tick(void)
+{
+    if (g_driver_state_slot) g_driver_state_slot[DRIVER_STATE_WORD_IO]++;
+}
+
 // Просил ли root не трогать железо (см. common.h/DRIVER_STATE_WORD_FREEZE).
 static inline bool driver_state_freeze_requested(void)
 {
@@ -84,9 +117,28 @@ static inline bool driver_state_freeze_requested(void)
     return g_driver_state_slot[DRIVER_STATE_WORD_FREEZE] != 0;
 }
 
+// Признак "держу отложенную reply-капу клиента" (см.
+// common.h/DRIVER_STATE_WORD_REPLY_HELD). Ставить сразу после
+// seL4_CNode_SaveCaller(), снимать там же, где капа удаляется из слота —
+// иначе root сочтёт, что спасать кого-то надо, когда спасать некого.
+static inline void driver_state_reply_held(bool held)
+{
+    if (g_driver_state_slot) g_driver_state_slot[DRIVER_STATE_WORD_REPLY_HELD] = held ? 1 : 0;
+}
+
 static inline void driver_state_step(seL4_Word step)
 {
     if (!g_driver_state_slot) return;
     g_driver_state_slot[DRIVER_STATE_WORD_STEP] = step;
     g_driver_state_slot[DRIVER_STATE_WORD_PROGRESS]++;
+}
+
+// Текущий шаг — чтобы вложенный помощник мог объявить СВОЙ шаг и вернуть
+// шаг вызывающего. Без этого вызывающий, объявивший, скажем, "чтение
+// дескриптора", после возврата из помощника оставался бы помечен шагом
+// помощника, и watchdog в логе называл бы не ту операцию.
+static inline seL4_Word driver_state_step_get(void)
+{
+    if (!g_driver_state_slot) return 0;
+    return g_driver_state_slot[DRIVER_STATE_WORD_STEP];
 }

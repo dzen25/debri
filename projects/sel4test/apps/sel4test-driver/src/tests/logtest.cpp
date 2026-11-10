@@ -139,20 +139,45 @@ static char rng_char() {
 // Настоящему журналу промежуточный буфер не нужен вовсе — данные сразу
 // формируются там, откуда их заберёт драйвер. Эталон рядом нужен только
 // тесту, для сверки.
-static void fill_record(long record) {
-    char *dst = env.shm + DATA_OFFSET;
+// issuse.txt №60, ВТОРАЯ ГОНКА — НА ОБЛАСТИ НАГРУЗКИ.
+// НАЙДЕНО НА ЖЕЛЕЗЕ 2026-11-09: путь уже писался под мьютексом, и чтение
+// 162 МБ в фоне больше не обрывалось, но logtest стал падать иначе —
+// "расхождение по смещению 0 внутри записи". Причина та же по форме:
+// данные готовились в ОБЩЕЙ области нагрузки ВНЕ мьютекса, а параллельный
+// hashtest под мьютексом читал туда свои 256 КБ и затирал их.
+// Поэтому эталон (g_expect) готовим когда угодно — он приватный, — а в
+// SHM запись уезжает только под взятым мьютексом, из vfs_put().
+static void fill_expect(long record);
+static void fill_shm_from_expect(void);
+
+// Готовит ТОЛЬКО эталон — он приватный, мьютекс для него не нужен.
+static void fill_expect(long record) {
     if (g_same) {
-        for (int i = 0; i < g_chunk; i++) { char c = SAME_PATTERN[i % SAME_PATTERN_LEN]; g_expect[i] = c; dst[i] = c; }
+        for (int i = 0; i < g_chunk; i++) g_expect[i] = SAME_PATTERN[i % SAME_PATTERN_LEN];
     } else {
         rng_seed((uint64_t)(record + 1));
-        for (int i = 0; i < g_chunk; i++) { char c = rng_char(); g_expect[i] = c; dst[i] = c; }
+        for (int i = 0; i < g_chunk; i++) g_expect[i] = rng_char();
     }
     g_expect[g_chunk] = '\0'; // у эталона есть запасной байт (VFS_WRITE_MAX + 1)
-    // В SHM терминатор НЕ пишем: область нагрузки ровно VFS_PAYLOAD_MAX
-    // байт, и запись такого же размера занимает её целиком — лишний байт
-    // уходил в соседнюю страницу, которой этой роли не выдано (hw
-    // 2026-09-06: FATAL FAULT по адресу конца области). Драйверу
-    // терминатор и не нужен, длину он берёт из регистра сообщения.
+}
+
+// Переносит эталон в ОБЩУЮ область нагрузки. Зовётся ТОЛЬКО из-под
+// мьютекса (см. vfs_put) — issuse.txt №60.
+// В SHM терминатор НЕ пишем: область нагрузки ровно VFS_PAYLOAD_MAX байт,
+// и запись такого же размера занимает её целиком — лишний байт уходил в
+// соседнюю страницу, которой этой роли не выдано (hw 2026-09-06: FATAL
+// FAULT по адресу конца области). Драйверу терминатор и не нужен, длину он
+// берёт из регистра сообщения.
+static void fill_shm_from_expect(void) {
+    char *dst = env.shm + DATA_OFFSET;
+    for (int i = 0; i < g_chunk; i++) dst[i] = g_expect[i];
+}
+
+// Прежнее имя сохранено: его зовёт и потоковый путь, которому SHM нужен
+// заранее (там мьютекс держится вокруг всей серии, см. vfs_stream_write).
+static void fill_record(long record) {
+    fill_expect(record);
+    fill_shm_from_expect();
 }
 
 // --- VFS ---
@@ -164,12 +189,13 @@ static void fill_record(long record) {
 static uint64_t g_us_lock = 0, g_us_call = 0, g_us_unlock = 0;
 
 static int vfs_put(const char *data, int len, bool append) {
-    // Данные уже лежат в SHM — их положил туда fill_record(). Копирования
-    // здесь больше нет намеренно, см. комментарий у fill_record.
     (void)data;
     uint64_t t = now_us();
-    my_strlcpy(env.shm + PATH_OFFSET, g_path, 128);
-    vfs_lock();
+    // issuse.txt №60 — и путь, И ДАННЫЕ уезжают в общие области ТОЛЬКО
+    // под взятым мьютексом. До правки данные лежали там заранее, и
+    // параллельный клиент VFS успевал их затереть своим чтением.
+    vfs_lock_with_path(env.shm + PATH_OFFSET, g_path, 128);
+    fill_shm_from_expect();
     g_us_lock += now_us() - t;
     t = now_us();
     seL4_SetMR(0, append ? 121 : 113); // SYS_APPEND_FILE / SYS_WRITE_FILE
@@ -186,8 +212,8 @@ static int vfs_put(const char *data, int len, bool append) {
 // Кусок файла по смещению (cmd 119). Возвращает число прочитанных байт
 // (0 = конец файла) или -1. Данные — в начале SHM.
 static int vfs_read_at(uint32_t offset) {
-    my_strlcpy(env.shm + PATH_OFFSET, g_path, 128);
-    vfs_lock();
+    // issuse.txt №60 — путь пишется ТОЛЬКО под взятым мьютексом.
+    vfs_lock_with_path(env.shm + PATH_OFFSET, g_path, 128);
     seL4_SetMR(0, 119); // SYS_READ_FILE
     seL4_SetMR(1, (seL4_Word)offset);
     seL4_Call(g_ep, seL4_MessageInfo_new(0, 0, 0, 2));
@@ -199,8 +225,8 @@ static int vfs_read_at(uint32_t offset) {
 }
 
 static int vfs_rm(void) {
-    my_strlcpy(env.shm + PATH_OFFSET, g_path, 128);
-    vfs_lock();
+    // issuse.txt №60 — путь пишется ТОЛЬКО под взятым мьютексом.
+    vfs_lock_with_path(env.shm + PATH_OFFSET, g_path, 128);
     seL4_SetMR(0, 120); // SYS_RM
     seL4_Call(g_ep, seL4_MessageInfo_new(0, 0, 0, 1));
     int rc = (int)seL4_GetMR(0);
@@ -210,8 +236,8 @@ static int vfs_rm(void) {
 
 // --- потоковая запись (cmd 122/123/124, см. h/exfat.h) ---
 static int vfs_stream_open(uint64_t reserve) {
-    my_strlcpy(env.shm + PATH_OFFSET, g_path, 128);
-    vfs_lock();
+    // issuse.txt №60 — путь пишется ТОЛЬКО под взятым мьютексом.
+    vfs_lock_with_path(env.shm + PATH_OFFSET, g_path, 128);
     seL4_SetMR(0, 122);
     seL4_SetMR(1, (seL4_Word)reserve);
     seL4_Call(g_ep, seL4_MessageInfo_new(0, 0, 0, 2));
@@ -226,8 +252,8 @@ static int vfs_stream_write(const char *data, int len) {
     // ПРЯМО В БУФЕРЕ, поэтому оставшийся от прошлого вызова путь уже не
     // маршрутизируется. Без этой строки закрытие потока возвращало -1
     // (отказ маршрутизации), а не код собственного обработчика.
-    my_strlcpy(env.shm + PATH_OFFSET, g_path, 128);
-    vfs_lock();
+    // issuse.txt №60 — путь пишется ТОЛЬКО под взятым мьютексом.
+    vfs_lock_with_path(env.shm + PATH_OFFSET, g_path, 128);
     seL4_SetMR(0, 123);
     seL4_SetMR(1, (seL4_Word)len);
     seL4_Call(g_ep, seL4_MessageInfo_new(0, 0, 0, 2));
@@ -236,8 +262,9 @@ static int vfs_stream_write(const char *data, int len) {
     return rc;
 }
 static int vfs_stream_close(void) {
-    my_strlcpy(env.shm + PATH_OFFSET, g_path, 128); // см. комментарий в vfs_stream_write
-    vfs_lock();
+    // issuse.txt №60 — путь пишется ТОЛЬКО под взятым мьютексом.
+    // см. комментарий в vfs_stream_write
+    vfs_lock_with_path(env.shm + PATH_OFFSET, g_path, 128);
     seL4_SetMR(0, 124);
     seL4_Call(g_ep, seL4_MessageInfo_new(0, 0, 0, 1));
     int rc = (int)seL4_GetMR(0);
@@ -261,8 +288,8 @@ static const char *IO_TAG_NAME[] = {
 // Разбивка блочных операций по вызывающему — отвечает на вопрос "кто именно
 // генерирует трафик", а не "сколько его всего".
 static void scsi_tags_print(void) {
-    my_strlcpy(env.shm + PATH_OFFSET, g_path, 128);
-    vfs_lock();
+    // issuse.txt №60 — путь пишется ТОЛЬКО под взятым мьютексом.
+    vfs_lock_with_path(env.shm + PATH_OFFSET, g_path, 128);
     seL4_SetMR(0, 127);
     seL4_MessageInfo_t r127 = seL4_Call(g_ep, seL4_MessageInfo_new(0, 0, 0, 1));
     // Драйвер мог не знать этой команды: тогда ответ короткий, а регистры
@@ -460,8 +487,8 @@ static void read_stats_print(long long bytes, long long us) {
 }
 
 static int vfs_touch(void) {
-    my_strlcpy(env.shm + PATH_OFFSET, g_path, 128);
-    vfs_lock();
+    // issuse.txt №60 — путь пишется ТОЛЬКО под взятым мьютексом.
+    vfs_lock_with_path(env.shm + PATH_OFFSET, g_path, 128);
     seL4_SetMR(0, 112); // SYS_TOUCH
     seL4_Call(g_ep, seL4_MessageInfo_new(0, 0, 0, 1));
     int rc = (int)seL4_GetMR(0);
@@ -680,7 +707,9 @@ int main(int argc, char *argv[]) {
         seL4_Word t_all = now_ms();
         for (long it = 1; it <= iterations; it++) {
             uint64_t t_shm = now_us();
-            fill_record(it - 1);
+            // issuse.txt №60 — для обычной записи в SHM кладёт сам vfs_put,
+            // уже под мьютексом. Потоковому пути область нужна заранее.
+            if (g_direct) fill_record(it - 1); else fill_expect(it - 1);
             us_shm += now_us() - t_shm;
 
             uint64_t t0 = now_us();

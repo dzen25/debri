@@ -169,6 +169,21 @@ enum BootIPCSlot {
     BOOT_USB_UAS_CMDRING_PADDR        = 182,
     BOOT_USB_UAS_STATRING_PADDR       = 183,
     BOOT_USB_UAS_STREAMS_PADDR        = 184,
+
+    // Драйвер GPIO/I2C (is_driver == 7). Как и у wifi/usb, это ОДИН EP, на
+    // котором драйвер слушает команды шелла; root раздаёт капу желающим.
+    //
+    // ГДЕ ЗДЕСЬ ПОТОЛОК (посчитано, чтобы следующий, кто добавляет слот,
+    // не выяснял это на железе). Boot-сообщение пишется в msg[] IPC-буфера
+    // ребёнка, а сам буфер лежит по child_ipc + 2048 в странице на 4096
+    // байт (см. spawn_process в main.cpp), то есть msg[N] приходится на
+    // байт 2056 + N*8. Страница кончается на 4096 — значит последний
+    // физически допустимый слот это 254. Объявленный массив msg[] короче
+    // (seL4_MsgMaxLength = 120 слов), и слоты от 128 заходят за него, в
+    // том числе за TLS-базу по child_ipc + 3072 — но так уже работают все
+    // слоты 128..184 (scratchpad'ы USB), подтверждённые на живом железе,
+    // так что это установившаяся практика проекта, а не новый риск.
+    BOOT_GPIO_EP                      = 185,
 };
 
 // Фаза 9.A (см. ROADMAP.md): индекс msg[]-слова (НЕ капа, НЕ CNode-слот —
@@ -324,6 +339,14 @@ constexpr seL4_Word DRIVER_LIVENESS_BLK_BADGE  = 0x10000;
 constexpr seL4_Word DRIVER_LIVENESS_NET_BADGE  = 0x20000;
 constexpr seL4_Word DRIVER_LIVENESS_WIFI_BADGE = 0x40000;
 constexpr seL4_Word DRIVER_LIVENESS_USB_BADGE  = 0x80000;
+// gpio_driver (is_driver == 7). Бейдж заведён для единообразия и
+// диагностики; автоперезапуск по таймауту для него СОЗНАТЕЛЬНО выключен
+// (WATCHDOG_TIMEOUT_MS[7] = 0, см. main.cpp): это пассивный сервер без
+// собственной аппаратной стейт-машины — он не "работает", пока его не
+// спросят, и молчание для него нормально, а не признак зависания.
+// Зависнуть он может только внутри одной операции I2C, и от этого есть
+// собственный программный предел ожидания (см. gpio_driver.cpp).
+constexpr seL4_Word DRIVER_LIVENESS_GPIO_BADGE = 0x200000;
 
 // Собственный тик heartbeat-watchdog'а: timer_driver -> root, на каждом
 // своём тике, БЕЗУСЛОВНО.
@@ -358,6 +381,39 @@ constexpr int DRIVER_STATE_WORD_STEP     = 2; // на каком шаге дра
 // Через общую страницу предупреждение доходит без IPC и ждёт сколько
 // нужно: драйвер увидит его на первой же итерации своего цикла.
 constexpr int DRIVER_STATE_WORD_FREEZE   = 3; // 1 = root просит не трогать железо до переэнумерации
+// "Я прямо сейчас держу отложенную reply-капу клиента в
+// VFS_PENDING_REPLY_SLOT своего CNode". Ставится СРАЗУ после
+// seL4_CNode_SaveCaller(), снимается в blk_vfs_reply()/usb_vfs_reply().
+//
+// Зачем понадобилось (issuse.txt №41, найдено на железе 2026-11-08).
+// root, отказавшись от попыток оживить драйвер, пытается забрать эту капу
+// и ответить клиенту ошибкой, чтобы шелл не остался занят навсегда.
+// Гейтом служило "драйвер не припаркован" — и этого НЕ ХВАТАЕТ: при
+// настоящем клине драйвер действительно не припаркован, но капы у него
+// нет, если он встал НЕ на VFS-команде (SaveCaller делается только для
+// команд 110-120). Результат — ядро печатало "CNode Copy/Mint/Move/
+// Mutate: Source slot invalid or empty" от имени ROOT, то есть шум ровно
+// в тот момент, когда читать лог важнее всего, и он маскировал бы
+// настоящую проблему с капами, случись она.
+// Признак явный: "не PARKED" — условие необходимое, но не достаточное,
+// а это — достаточное.
+constexpr int DRIVER_STATE_WORD_REPLY_HELD = 4; // 1 = в VFS_PENDING_REPLY_SLOT лежит капа клиента
+// Счётчик РЕАЛЬНЫХ операций с носителем (не "драйвер жив", а "сейчас идёт
+// обмен с устройством"). Нужен для DVFS: см. issuse.txt №59.
+//
+// ЗАЧЕМ ОТДЕЛЬНОЕ СЛОВО, А НЕ PROGRESS. Губернатор частоты (Фаза 7,
+// SYS_CPUFREQ_GOVERNOR_TICK в timer_driver.cpp) решает по активности ВВОДА
+// В ШЕЛЛЕ с порогом простоя 8 с — а при работе с накопителем процессор как
+// раз ПРОСТАИВАЕТ, драйвер ждёт устройство. Поэтому длинное копирование
+// шло на 600 МГц, минимуме диапазона. PROGRESS для этого не годится: он
+// бьётся на КАЖДОЙ итерации главного цикла драйвера (см.
+// driver_state_step(USB_STEP_IDLE)), то есть и на холостом ходу.
+//
+// Цена на горячем пути — ровно одна запись в кэшируемую память на блочную
+// операцию (страница кэшируемая с 2026-11-08, см. issuse.txt №41), то есть
+// пренебрежимо мало на фоне самой передачи. Мейлбокс VideoCore (он дорогой)
+// root трогает ТОЛЬКО на переходе низкая<->высокая, не на каждом тике.
+constexpr int DRIVER_STATE_WORD_IO = 5; // монотонный счётчик блочных операций
 
 // Шаги usb_driver для пошагового watchdog-мониторинга (по прямой просьбе
 // пользователя 2026-09-05: "добавить мониторинг watchdog'ом на каждый шаг
@@ -386,6 +442,18 @@ enum UsbStep : seL4_Word {
     USB_STEP_EXFAT_MOUNT,
     USB_STEP_UNMOUNT,
     USB_STEP_BUS_RESET,
+    // Мелкая разметка горячих мест: по ней watchdog называет, на КАКОЙ
+    // операции драйвер перестал двигаться. Заведена 2026-09-12, когда
+    // JTAG показал вечное ожидание внутри опроса хаба, а по шагу
+    // "опрос interrupt-эндпоинта хаба" нельзя было понять, какое именно
+    // обращение к xHCI повисло.
+    USB_STEP_EVT_DRAIN,
+    USB_STEP_KBD_REPORT,
+    USB_STEP_KBD_LISTEN,
+    USB_STEP_HUB_LISTEN,
+    USB_STEP_HUB_PORT_STATUS,
+    USB_STEP_EP0_DOORBELL,
+    USB_STEP_EP0_WAIT,
     USB_STEP_COUNT
 };
 
@@ -399,6 +467,66 @@ constexpr seL4_Word DRIVER_STATE_PARKED = 1; // стоит в главном seL
 // 8-байтовое выравнивание слова состояния — страница Device-памяти иначе
 // ловит Alignment Fault (см. project_psych_ward_os_shm_alignment в памяти).
 constexpr seL4_Word DRIVER_STATE_SLOT_STRIDE = 64;
+
+// --- issuse.txt №55: ПРИЗНАК ЖИВОСТИ САМОГО ROOT'А ---
+// У PM_WDOG есть слепая зона. Он кормится только в ветке TIMER_IRQ_BADGE
+// главного цикла timer_driver, то есть ловит ровно один класс отказа —
+// "ядро перестало исполнять код timer_driver" (заклиненный большой замок).
+// НАБЛЮДЕНО 2026-11-08 16:48-17:35: плата замолчала целиком при полном
+// простое, timer_driver при этом исполнялся и аккуратно кормил сторож все
+// 44 минуты — то есть зависание, которое timer_driver не задевает, для
+// сторожа невидимо, и плата остаётся мертва без автоматического
+// восстановления. Эхо при наборе печатает шелл, значит шелл был жив за
+// секунды до смерти; кто именно заблокировался, установить не удалось.
+// Лечение: timer_driver должен видеть не только себя, но и root'а.
+// Слот 0 страницы состояния не принадлежит ни одному драйверу
+// (driver_state_init() отвергает is_driver == 0), и отдан под счётчик,
+// который root увеличивает в своём обработчике watchdog-тика. Если
+// счётчик не менялся дольше ROOT_ALIVE_GIVEUP_MS — цепочка выше
+// timer_driver встала, и кормить сторож больше нельзя.
+// ПОЧЕМУ НЕ IPC: зависший root на IPC не ответит, а seL4_Call к нему
+// повесил бы и timer_driver — ровно та же причина, по которой появилась
+// сама эта страница.
+constexpr int DRIVER_STATE_ROOT_SLOT       = 0;
+constexpr int DRIVER_STATE_WORD_ROOT_ALIVE = 0; // монотонный счётчик тиков watchdog'а root'а
+// ПОСЛЕДНИЙ ШАГ ROOT'А. Нужен из-за живого наблюдения 2026-11-09 (см.
+// issuse.txt №9, вторая улика): плата ушла в цикл, и root переставал
+// обрабатывать тики РАНЬШЕ, чем успевал напечатать хоть одну свою строку,
+// — по логу не было видно вообще ничего. Печатать из root'а в такой
+// ситуации нельзя (он уже заблокирован), поэтому он оставляет метку в той
+// же странице состояния, а печатает её timer_driver — тот жив по условию,
+// раз именно он решает прекратить кормить сторож.
+constexpr int DRIVER_STATE_WORD_ROOT_STEP  = 1;
+enum RootStep : seL4_Word {
+    ROOT_STEP_RECV            = 0,  // стоит в главном seL4_Recv, работы нет
+    ROOT_STEP_WD_TICK         = 1,  // обрабатывает watchdog-тик
+    ROOT_STEP_TIMER_CALL      = 2,  // синхронный вызов к timer_driver
+    ROOT_STEP_LOAD_FILE       = 3,  // читает файл с диска через blk_driver
+    ROOT_STEP_SPAWN           = 4,  // спавн процесса
+    ROOT_STEP_RECOVER         = 5,  // восстановление драйвера
+    ROOT_STEP_USB_RESET       = 6,  // сброс USB/PCIe-шины
+    ROOT_STEP_WAIT_PARKED     = 7,  // ждёт PARKED у драйвера
+    ROOT_STEP_SYSCALL         = 8,  // обрабатывает syscall клиента (номер — в младших битах выше 8)
+    // Подшаги балансировки. Заведены 2026-11-09: метка показала, что root
+    // стабильно встаёт в SYS_BALANCE (141), но этого мало — внутри него
+    // шесть разных блокирующих вызовов. В старших битах едет уточнение:
+    // для вызовов к представителю ядра — его is_driver, для переноса — pid.
+    ROOT_STEP_BAL_RESET_REP   = 9,  // seL4_Call к представителю ядра (сброс счётчика)
+    ROOT_STEP_BAL_SLEEP       = 10, // SYS_SLEEP_MS на окно измерения
+    ROOT_STEP_BAL_FINAL_REP   = 11, // seL4_Call к представителю ядра (финализация)
+    ROOT_STEP_BAL_GOVERNOR    = 12, // тик губернатора частоты к timer_driver
+    ROOT_STEP_BAL_MIGRATE     = 13, // перенос процесса на другое ядро
+};
+// Номер syscall'а кладём в старшие биты, чтобы одна метка несла и фазу, и
+// что именно обрабатывается: ROOT_STEP_SYSCALL | (num << 8).
+constexpr seL4_Word ROOT_STEP_SYSCALL_SHIFT = 8;
+// Порог взят С БОЛЬШИМ ЗАПАСОМ: это НОВЫЙ триггер перезагрузки, и ложное
+// срабатывание хуже самого зависания — оно рвёт длинные легитимные
+// операции. Root обрабатывает тик каждые ROOT_WATCHDOG_TICK_PERIOD_MS
+// (50 мс), то есть 30 секунд это 600 пропущенных тиков подряд. Самая
+// длинная легитимная занятость root'а — полный сброс шины PCIe с
+// переэнумерацией, единицы секунд.
+constexpr seL4_Word ROOT_ALIVE_GIVEUP_MS = 30000;
 
 // Слот CSpace процесса, в который ядро минтит capability активного пайпа
 // (см. SYS_PIPE/SYS_PIPE_CLOSE в main.cpp и запрос пайпа в shell.cpp).
@@ -634,8 +762,64 @@ constexpr seL4_Word SYS_DRIVER_SIGNAL = 148;
 // Теперь root назначает источник после каждого (ре)спавна usb_driver, а
 // при смерти процесса-источника uart_driver снимает назначение сам (по
 // SYS_CANCEL_PENDING_FOR_PID, который root и так шлёт ему до уборки).
+// Спросить у timer_driver частоту произвольного клока через VideoCore
+// mailbox. MR1 = id клока (см. MBOX_CLOCK_ID_* в platform.h); ответ:
+// MR0 = 1/0 (удалось), MR1 = Гц.
+//
+// Зачем отдельный вызов, а не прямой mailbox у вызывающего: регистры
+// mailbox'а — ОДИН аппаратный ресурс с единственной парой
+// запрос/ответ, и два процесса, пишущих в него одновременно, перепутают
+// свои ответы. Владелец mailbox-фрейма — timer_driver, поэтому спрашивают
+// через него. Первый потребитель — gpio_driver: без настоящей частоты
+// core clock делитель I2C задать нельзя, а угадывать её нельзя тем более.
+constexpr seL4_Word SYS_GET_CLOCK_RATE = 157;
+
 constexpr seL4_Word SYS_KBD_SET_SOURCE = 155;
 constexpr seL4_Word SYS_KBD_INJECT     = 156;
+
+// --- Команды gpio_driver (MR0 при вызове на BOOT_GPIO_EP) ---
+//
+// Нумерация своя, не из пространства SYS_*: это не системный вызов к
+// root'у, а протокол одного драйвера, как USB_CMD_* у usb_driver.
+// Во всех ответах MR0 — статус: 0 = успех, иначе код ошибки GPIO_ERR_*.
+constexpr seL4_Word GPIO_CMD_SET_FUNC   = 1;  // MR1=пин, MR2=значение поля FSEL (GPIO_FSEL_*)
+constexpr seL4_Word GPIO_CMD_WRITE      = 2;  // MR1=пин, MR2=0|1
+constexpr seL4_Word GPIO_CMD_READ       = 3;  // MR1=пин            -> MR1=уровень 0|1
+constexpr seL4_Word GPIO_CMD_SET_PULL   = 4;  // MR1=пин, MR2=GPIO_PULL_*
+constexpr seL4_Word GPIO_CMD_INFO       = 5;  // MR1=пин            -> MR1=FSEL, MR2=уровень, MR3=подтяжка
+constexpr seL4_Word GPIO_CMD_I2C_SPEED  = 10; // MR1=Гц             -> MR1=фактические Гц, MR2=делитель
+constexpr seL4_Word GPIO_CMD_I2C_SCAN   = 11; //                    -> MR1..MR4: битовая карта адресов 0..127
+constexpr seL4_Word GPIO_CMD_I2C_WRITE  = 12; // MR1=адрес, MR2=длина, MR3.. = байты (по одному в слове)
+constexpr seL4_Word GPIO_CMD_I2C_READ   = 13; // MR1=адрес, MR2=длина -> MR1=прочитано, MR2.. = байты
+// Запись-затем-чтение БЕЗ отпускания шины между ними — основной способ
+// прочитать регистр устройства ("напиши номер регистра, потом читай").
+// MR1=адрес, MR2=сколько писать, MR3=сколько читать, MR4.. = байты записи.
+// Ответ: MR1=прочитано, MR2.. = байты.
+constexpr seL4_Word GPIO_CMD_I2C_RDWR   = 14;
+constexpr seL4_Word GPIO_CMD_STATUS     = 20; // -> MR1=core clock Гц, MR2=делитель, MR3=Гц шины, MR4=1 если частота от прошивки
+
+// Сколько байт за одну операцию I2C. Предел — IPC: один байт на слово
+// сообщения, а в msg[] их seL4_MsgMaxLength (120) минус служебные.
+constexpr int GPIO_I2C_MAX_LEN = 64;
+
+constexpr seL4_Word GPIO_ERR_BAD_PIN   = 1; // пин вне 0..RPI4_GPIO_PIN_COUNT-1
+constexpr seL4_Word GPIO_ERR_BAD_ARG   = 2;
+constexpr seL4_Word GPIO_ERR_NO_DEV    = 3; // адрес не подтвердил приём (NACK) — устройства нет
+constexpr seL4_Word GPIO_ERR_TIMEOUT   = 4; // контроллер не поднял DONE за отведённое время
+constexpr seL4_Word GPIO_ERR_CLKT      = 5; // слейв растянул такт дольше таймаута
+constexpr seL4_Word GPIO_ERR_NOT_READY = 6; // окно регистров не замаплено
+
+// Шаги gpio_driver для пошагового watchdog'а. Нумерация общая с UsbStep
+// (одно поле DRIVER_STATE_WORD_STEP на все драйверы), поэтому начинаем
+// заведомо выше USB_STEP_COUNT, чтобы имена шагов не перепутались.
+enum GpioStep : seL4_Word {
+    GPIO_STEP_IDLE = 200,
+    GPIO_STEP_PIN_OP,
+    GPIO_STEP_I2C_WRITE,
+    GPIO_STEP_I2C_READ,
+    GPIO_STEP_I2C_SCAN,
+    GPIO_STEP_COUNT
+};
 constexpr int DRIVER_SIGNAL_STOP = 0;
 constexpr int DRIVER_SIGNAL_START = 1;
 constexpr int DRIVER_SIGNAL_RESTART = 2;

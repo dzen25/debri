@@ -861,12 +861,24 @@ static void net_check_wifi_link(seL4_CPtr console_ep) {
         s.dhcp_attempt = 0;
     } else if (!link_up && s.link_up) {
         // Диагностика живого бага (см. platform.h/situation.txt): reason
-        // должен быть один из WIFI_LINK_REASON_* (STARTUP_RESET/CONNECT_FAIL/
-        // SYS_STOP_WIFI), СВЕЖЕ записанный ИМЕННО этим переходом. Если тут
-        // окажется 0 (WIFI_LINK_REASON_NONE) или явно устаревшее значение —
-        // это прямое доказательство, что пишет НЕ один из 4 известных сайтов.
+        // должен быть один из WIFI_LINK_REASON_*, СВЕЖЕ записанный ИМЕННО
+        // этим переходом. Если тут окажется 0 (WIFI_LINK_REASON_NONE) или
+        // явно устаревшее значение — это прямое доказательство, что пишет
+        // НЕ один из известных сайтов.
+        // issuse.txt №4 — к трём прежним причинам добавились три новых:
+        // DEAUTH(5)/DISASSOC(6)/LINK_DOWN(7). Их пишет wifi_driver из
+        // heartbeat-тика, и ровно они означают "связь РЕАЛЬНО потеряна", а
+        // не "мы сами её опустили". Печатаем словом: читать числа в логе,
+        // сверяясь с platform.h, приходилось каждый раз заново.
+        seL4_Word why = *(volatile uint32_t*)(g_shm_vaddr + WIFI_SHM_LINK_STATE_REASON_OFFSET);
         sys_puts(console_ep, "[NET] Wi-Fi link down (disconnected), reason=");
-        put_dec(console_ep, *(volatile uint32_t*)(g_shm_vaddr + WIFI_SHM_LINK_STATE_REASON_OFFSET));
+        put_dec(console_ep, why);
+        if (why == WIFI_LINK_REASON_DEAUTH)         sys_puts(console_ep, " (точка доступа отключила нас)");
+        else if (why == WIFI_LINK_REASON_DISASSOC)  sys_puts(console_ep, " (разассоциация)");
+        else if (why == WIFI_LINK_REASON_LINK_DOWN) sys_puts(console_ep, " (линк опущен прошивкой)");
+        else if (why == WIFI_LINK_REASON_SYS_STOP_WIFI) sys_puts(console_ep, " (ручной wifi stop)");
+        else if (why == WIFI_LINK_REASON_CONNECT_FAIL)  sys_puts(console_ep, " (connect не удался)");
+        else if (why == WIFI_LINK_REASON_STARTUP_RESET) sys_puts(console_ep, " (сброс при старте драйвера)");
         sys_puts(console_ep, ".\n");
         s.have_router_mac = false;
         s.have_onlink_mac = false;

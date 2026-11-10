@@ -171,6 +171,18 @@ static void flush_rootserver_shm() {
     }
 }
 
+// issuse.txt №60 — тот же flush, но по одному диапазону страниц.
+// Загрузчику ELF незачем вычищать все SHM_TOTAL_PAGES на КАЖДЫЙ чанк (а
+// он делает это дважды за чанк): своих у него 16, а не 96, и каждая
+// лишняя страница — отдельный системный вызов.
+static void flush_rootserver_shm_pages(int first, int count) {
+    if (first < 0) { count += first; first = 0; }
+    if (first + count > SHM_TOTAL_PAGES) count = SHM_TOTAL_PAGES - first;
+    for (int i = 0; i < count; i++) {
+        seL4_ARM_Page_CleanInvalidate_Data(shm_frames[first + i], 0, 4096);
+    }
+}
+
 // Фаза 6.1 (SMP): дописывает десятичное представление val в buf (без
 // нуль-терминатора), возвращает число записанных символов — тот же приём
 // реверса цифр, что уже инлайнился в SYS_PS для pid, вынесен в helper, т.к.
@@ -540,6 +552,11 @@ static bool shm_page_allowed_for_role(int is_driver, int page) {
     // они существуют только чтобы будущая фиксированная страница не
     // сдвигала адреса растущих областей.
     if (page < SHM_DYNAMIC_FIRST_PAGE) return false;
+    // issuse.txt №60 — область загрузчика ELF: она НЕ часть нагрузки VFS и
+    // выдаётся только тем, кто обслуживает чтение файлов для root'а.
+    // Шеллу, утилитам и exec-процессам она не нужна — и именно поэтому их
+    // путь больше невозможно затереть загрузкой ELF.
+    if (page >= SHM_PAGE_LOADER_FIRST) return is_driver == 3 || is_driver == 6;
     // Staging-областей больше нет (см. SHM_STAGING_PAGES в platform.h) —
     // вся растущая часть это нагрузка VFS.
     return shm_role_needs_vfs_payload(is_driver);
@@ -945,13 +962,23 @@ static bool g_usb_driver_ready = false;
 // (hw-подтверждено: реальный `wifi scan` ~30с не вызвал ложного
 // срабатывания), драйвер физически не может ответить heartbeat'ом мимо
 // этого; таймаут должен быть заведомо больше худшего легального случая.
-static seL4_Word g_driver_last_seen_ms[7] = {0, 0, 0, 0, 0, 0, 0};
-static bool g_auto_restart_enabled[7] = {false, false, false, false, false, false, false};
-static constexpr seL4_Word WATCHDOG_TIMEOUT_MS[7] = {0, 0, 0, 3000, 5000, 45000, 5000};
+// Размер 8, а не 7: индекс — это is_driver, и после появления
+// gpio_driver (is_driver == 7) обращение по [7] стало законным. Сам
+// gpio_driver по таймауту НЕ перезапускается (см. WATCHDOG_TIMEOUT_MS
+// ниже и DRIVER_LIVENESS_GPIO_BADGE в common.h), но держать массивы
+// короче максимального индекса — это ждать выхода за границу.
+static seL4_Word g_driver_last_seen_ms[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+static bool g_auto_restart_enabled[8] = {false, false, false, false, false, false, false, false};
+// Индекс 7 (gpio_driver) — ноль, как у uart/timer: пассивный сервер,
+// который молчит, пока его не спросят. Сам цикл сканирования ходит по
+// 3..6, так что ноль здесь — просто честная запись отсутствия надзора.
+static constexpr seL4_Word WATCHDOG_TIMEOUT_MS[8] = {0, 0, 0, 3000, 5000, 45000, 5000, 0};
 
 // issuse.txt №74, часть "б" (адаптивный перенос драйверов между ядрами) —
 // общая страница состояния драйверов. Фрейм создаётся один раз в main(),
-// мапится НЕКЭШИРУЕМО и в root_vspace (PLAT_DRIVER_STATE_ROOT_VADDR), и —
+// мапится КЭШИРУЕМО (см. разбор у создания фрейма в main(), issuse.txt
+// №41 — некэшируемое отображение здесь означало DEVICE_nGnRnE и вешало
+// всю плату) и в root_vspace (PLAT_DRIVER_STATE_ROOT_VADDR), и —
 // копией капы — в каждый драйвер (PLAT_DRIVER_STATE_VADDR /
 // PLAT_DRIVER_STATE_USB_VADDR, см. spawn_process()). Глобал, а не параметр
 // spawn_process(), сознательно: у той уже ~54 позиционных параметра, и
@@ -961,6 +988,17 @@ static constexpr seL4_Word WATCHDOG_TIMEOUT_MS[7] = {0, 0, 0, 3000, 5000, 45000,
 // шанса заблокироваться, что и есть весь смысл механизма.
 static seL4_CPtr g_driver_state_frame = 0;
 static volatile seL4_Word *g_driver_state_page = nullptr;
+
+// issuse.txt №9 — метка "где сейчас root". Обычная запись в общую
+// страницу, без syscall'ов: ставить её можно и там, где root вот-вот
+// заблокируется. Печатает её timer_driver (см. его ветку TIMER_IRQ), а не
+// root: смысл метки в том, что сам root в этот момент уже не отвечает.
+static void root_step(seL4_Word step) {
+    if (g_driver_state_page == nullptr) return;
+    g_driver_state_page[(seL4_Word)DRIVER_STATE_ROOT_SLOT * (DRIVER_STATE_SLOT_STRIDE / sizeof(seL4_Word))
+                        + DRIVER_STATE_WORD_ROOT_STEP] = step;
+}
+
 
 // Badged-копия mmc_shared_irq_ntfn с ROOT_WATCHDOG_TICK_BADGE — её
 // spawn_process() выдаёт timer_driver'у (is_driver==2), и тот сигналит ею
@@ -981,8 +1019,18 @@ static seL4_CPtr g_usb_cmd_ep = 0;
 // менялось. Растущий счётчик означает "занят, но жив и дойдёт до своего
 // таймаута"; замерший при непарковке — "ядро физически не исполняет код
 // драйвера", то есть настоящий аппаратный стопор.
-static seL4_Word g_driver_last_progress[7] = {0, 0, 0, 0, 0, 0, 0};
-static seL4_Word g_driver_progress_seen_ms[7] = {0, 0, 0, 0, 0, 0, 0};
+static seL4_Word g_driver_last_progress[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+static seL4_Word g_driver_progress_seen_ms[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+// Уже сообщили про зависший шаг этого драйвера? Сбрасывается, как только
+// прогресс снова пошёл (см. блок watchdog'а ниже).
+static bool g_driver_stuck_reported[8] = {false, false, false, false, false, false, false, false};
+// Значение счётчика прогресса в момент, когда объявили зависание. Строку
+// "прогресс снова идёт" печатаем, ТОЛЬКО если счётчик с тех пор реально
+// сдвинулся. Иначе она врала: watchdog после сброса шины перезапускает
+// отсчёт времени принудительно (см. g_driver_progress_seen_ms[6] ниже), и
+// одного этого хватало, чтобы на следующем тике напечатать "снова идёт" —
+// сразу после строки "Сброс шины не закрыл вопрос".
+static seL4_Word g_driver_stuck_progress[8] = {0, 0, 0, 0, 0, 0, 0, 0};
 
 static const char *usb_step_name(seL4_Word step) {
     switch (step) {
@@ -1003,16 +1051,55 @@ static const char *usb_step_name(seL4_Word step) {
         case USB_STEP_EXFAT_MOUNT:     return "монтирование exFAT";
         case USB_STEP_UNMOUNT:         return "размонтирование";
         case USB_STEP_BUS_RESET:       return "сброс шины";
+        case USB_STEP_EVT_DRAIN:       return "разбор кольца событий (ERDP)";
+        case USB_STEP_KBD_REPORT:      return "разбор отчёта клавиатуры";
+        case USB_STEP_KBD_LISTEN:      return "вооружение эндпоинта клавиатуры (doorbell)";
+        case USB_STEP_HUB_LISTEN:      return "вооружение interrupt-эндпоинта хаба (doorbell)";
+        case USB_STEP_HUB_PORT_STATUS: return "чтение состояния порта хаба";
+        case USB_STEP_EP0_DOORBELL:    return "запись доорбелла EP0 (обращение к xHCI)";
+        case USB_STEP_EP0_WAIT:        return "ожидание ответа на control-запрос";
+        // gpio_driver (is_driver == 7) пишет в то же поле — нумерация у
+        // GpioStep начинается с 200, чтобы не пересечься с UsbStep.
+        case GPIO_STEP_IDLE:           return "простой (GPIO)";
+        case GPIO_STEP_PIN_OP:         return "операция с пином GPIO";
+        case GPIO_STEP_I2C_WRITE:      return "запись по I2C";
+        case GPIO_STEP_I2C_READ:       return "чтение по I2C";
+        case GPIO_STEP_I2C_SCAN:       return "опрос адресов I2C";
         default:                       return "неизвестный шаг";
     }
 }
 
 // Сколько раз подряд heartbeat-watchdog делал полный сброс USB-шины, не
 // дождавшись между попытками ни одного признака жизни от usb_driver.
-// Обнуляется первым же пришедшим liveness-сигналом. Нужен, чтобы
-// по-настоящему мёртвая шина не превращалась в бесконечный цикл
-// PERST-дёрганья (см. главный цикл).
+// issuse.txt №9 — ОБНУЛЯЕТСЯ НЕ ПО ПЕРВОМУ ПИСКУ, А ПО УСТОЙЧИВОЙ ЖИЗНИ.
+// НАЙДЕНО НА ЖЕЛЕЗЕ 2026-11-09: предохранитель не срабатывал НИКОГДА,
+// хотя плата перезагружалась по кругу. Причина — счётчик обнулялся первым
+// же пришедшим liveness-сигналом, а usb_driver после каждого сброса
+// успевает пискнуть один раз и снова встать. То есть "успех сброса"
+// определялся как "драйвер пискнул", и предел был недостижим.
+// Теперь успехом считается ТИШИНА ПОСЛЕ СБРОСА: счётчик обнуляется
+// только если с последнего полного сброса прошло больше
+// USB_RESET_SUCCESS_QUIET_MS и драйвер за это время продолжал сигналить.
+// Иначе цикл "сброс -> писк -> стопор -> сброс" самоподдерживается.
 static int g_usb_reset_attempts = 0;
+static seL4_Word g_usb_last_reset_ms = 0; // когда делали последний полный сброс шины
+constexpr seL4_Word USB_RESET_SUCCESS_QUIET_MS = 20000;
+
+// issuse.txt №9 — ПРЕДЕЛ ПОПЫТОК ВОССТАНОВЛЕНИЯ ДЛЯ ЛЮБОГО ДРАЙВЕРА.
+// Предел существовал только для usb_driver. Живой лог 2026-11-09 показал,
+// чем это кончается для остальных: "Heartbeat timeout for is_driver=4
+// (net_driver)" печаталось раз за разом, и каждая попытка стоила root'у
+// целого круга работы (ожидание PARKED, печать, сброс шины). Сам цикл
+// плату уже не убивает — это закрыто предохранителем на сбросы, — но
+// крутиться вечно он не должен: мёртвый драйвер лучше вечного цикла, и
+// пользователю нужно ОДНО честное сообщение, а не поток.
+// Обнуление — по тому же правилу, на котором я один раз уже ошибся (см.
+// USB_RESET_SUCCESS_QUIET_MS): не по первому признаку жизни, а по
+// устойчивой тишине после последней попытки.
+constexpr int DRIVER_RECOVER_MAX_CONSECUTIVE = 5;
+constexpr seL4_Word DRIVER_RECOVER_QUIET_MS = 20000;
+static int       g_driver_recover_attempts[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+static seL4_Word g_driver_recover_at_ms[8]    = {0, 0, 0, 0, 0, 0, 0, 0};
 
 // Сброс шины прошёл, а сказать драйверу "перечисляй заново" было некому:
 // он в этот момент не отвечал. Контроллер после PERST+перезаливки
@@ -1033,6 +1120,23 @@ constexpr int USB_RESET_MAX_CONSECUTIVE = 3;
 // текущим держателем (root создал объект и всегда сохраняет на него
 // сигнал-капу, см. "main.cpp сигналит vfs_mutex_ntfn один раз сразу после
 // создания" в shell.cpp).
+// issuse.txt №59 (DVFS по вводу-выводу). Губернатор частоты решал по
+// активности ввода В ШЕЛЛЕ, а при копировании процессор простаивает —
+// драйвер ждёт устройство, и частота уходила на минимум посреди копии.
+// Теперь драйверы считают реальные блочные операции в общей странице
+// (common.h/DRIVER_STATE_WORD_IO), а root раз в тик сторожа (50 мс)
+// смотрит, двинулся ли счётчик.
+//
+// ПОЧЕМУ С УДЕРЖАНИЕМ, А НЕ "двинулся -> высокая, не двинулся -> низкая":
+// внутри одной копии между командами есть паузы, и без удержания частота
+// дребезжала бы туда-сюда, а каждый переход — это вызов мейлбокса
+// VideoCore, он дорогой. Удержание 400 мс покрывает паузы внутри копии и
+// при этом возвращает экономию почти сразу после её конца.
+constexpr seL4_Word IO_BOOST_HOLD_MS = 400;
+static seL4_Word g_io_counter_seen[8] = {0};
+static seL4_Word g_io_last_ms = 0;
+static bool      g_io_boost_on = false;
+
 static seL4_Word g_vfs_lock_holder_pid = 0;
 static seL4_CPtr g_vfs_mutex_ntfn_cap = 0;
 
@@ -1054,19 +1158,29 @@ constexpr uint32_t SIG_TRAILER_SIZE = 68; // 4 (magic) + 64 (подпись)
 // один. -1 — ошибка чтения/файл не найден; иначе — сколько байт реально
 // прочитано (может быть 0 для пустого файла).
 static int read_file_raw_from_disk(seL4_CPtr blk_ep, const char* filename, char* load_buffer) {
+    // issuse.txt №60 — СВОЯ ОБЛАСТЬ, не страница 0 и не нагрузка VFS.
+    // Раньше и путь, и данные брались из общих на всех областей, а
+    // VFS-мьютекс root при этом не брал: загрузка ELF рвала чтение
+    // работающего клиента. Теперь загрузчик пишет свой путь в
+    // LOADER_PATH_OFFSET и получает данные в LOADER_PAYLOAD_OFFSET, а
+    // признак "работай с областью загрузчика" едет в MR2 — его разбирают
+    // оба файловых драйвера (cmd 119).
     char* shm = rootserver_shm_base;
     uint32_t total_read = 0;
 
     while (1) {
-        // Драйвер перезаписывает SHM, поэтому имя файла восстанавливаем перед каждым запросом
-        strncpy(shm, filename, 63);
-        shm[63] = '\0';
-        flush_rootserver_shm(); // иначе имя файла может не долететь до RAM к моменту, когда blk_driver его некэшируемо прочитает
+        // Драйвер перезаписывает область, поэтому имя файла восстанавливаем перед каждым запросом
+        strncpy(shm + LOADER_PATH_OFFSET, filename, 63);
+        shm[LOADER_PATH_OFFSET + 63] = '\0';
+        // иначе имя файла может не долететь до RAM к моменту, когда blk_driver его некэшируемо прочитает
+        flush_rootserver_shm_pages(SHM_PAGE_LOADER_FIRST, SHM_LOADER_PAGES);
 
+        root_step(ROOT_STEP_LOAD_FILE); // issuse.txt №9 — блокирующий вызов к драйверу
         seL4_SetMR(0, 119); // SYS_READ_FILE
         seL4_SetMR(1, total_read); // Передаем СМЕЩЕНИЕ (offset)
+        seL4_SetMR(2, 1);          // issuse.txt №60: область загрузчика, не общая
 
-        seL4_MessageInfo_t msg = seL4_MessageInfo_new(0, 0, 0, 2);
+        seL4_MessageInfo_t msg = seL4_MessageInfo_new(0, 0, 0, 3);
         seL4_Call(blk_ep, msg);
 
         int status = seL4_GetMR(0);
@@ -1074,12 +1188,14 @@ static int read_file_raw_from_disk(seL4_CPtr blk_ep, const char* filename, char*
 
         if (status != 0) return -1; // Ошибка чтения или файл не найден
         if (bytes_read == 0) break;    // Конец файла (EOF)
+        // Драйвер обязан был урезать чанк по LOADER_PAYLOAD_MAX. Если
+        // ответ больше — это драйвер старой сборки или испорченный ответ;
+        // копировать столько значит выйти за область и затереть чужое.
+        if ((uint32_t)bytes_read > LOADER_PAYLOAD_MAX) return -1;
 
-        flush_rootserver_shm(); // иначе можем прочитать устаревшую закэшированную копию вместо свежего ответа blk_driver
-        // Копируем полученный безопасный кусок в большой буфер Rootserver'а
-        // Содержимое приходит в область полезной нагрузки, а не в начало
-        // SHM (см. VFS_PAYLOAD_OFFSET в platform.h) — начало занято путём.
-        memcpy(load_buffer + total_read, shm + VFS_PAYLOAD_OFFSET, bytes_read);
+        // иначе можем прочитать устаревшую закэшированную копию вместо свежего ответа blk_driver
+        flush_rootserver_shm_pages(SHM_PAGE_LOADER_FIRST, SHM_LOADER_PAGES);
+        memcpy(load_buffer + total_read, shm + LOADER_PAYLOAD_OFFSET, bytes_read);
         total_read += bytes_read;
     }
     return (int)total_read;
@@ -1197,6 +1313,11 @@ struct LoadSnapshot {
     uint64_t proc_util[256]; // валиден только если core_enabled[pcbs[i].core]
 };
 
+// issuse.txt №9 — гейт "драйвер стоит в своём Recv" определён ниже, а нужен
+// уже здесь: без него сбор снимка загрузки звонит драйверу, который может
+// быть завис, и вешает root навсегда.
+static bool driver_is_parked(int is_driver);
+
 static void collect_load_snapshot(LoadSnapshot &snap, seL4_CPtr console_ep, seL4_CPtr blk_ep,
                                    seL4_CPtr net_cmd_send_ep, seL4_CPtr wifi_cmd_send_ep,
                                    seL4_CPtr timer_ep) {
@@ -1213,10 +1334,59 @@ static void collect_load_snapshot(LoadSnapshot &snap, seL4_CPtr console_ep, seL4
     snap.core_enabled[0] = true;
     snap.core_enabled[1] = snap.core_enabled[2] = snap.core_enabled[3] = false;
     int representative[4] = {-1, -1, -1, -1}; // pid представителя каждого ядра (для парного Finalize после сна)
-    for (int c = 1; c < 4; c++) {
+
+    // issuse.txt №9 — IPC-ОПРОС ПРЕДСТАВИТЕЛЕЙ ЯДЕР ОТКЛЮЧЁН.
+    //
+    // ЖИВОЙ ФАКТ 2026-11-09, два прогона. Метка живости root'а показала,
+    // что он стабильно встаёт в обработчике балансировки, а уточнённая
+    // метка назвала точку — ROOT_STEP_BAL_RESET_REP, то есть ровно этот
+    // блокирующий seL4_Call к представителю ядра. Гейт driver_is_parked()
+    // перед вызовом НЕ ПОМОГ, и не мог: он принципиально не атомарен с
+    // самим вызовом — между проверкой и Call драйвер успевает уйти в
+    // работу и зависнуть на стопоре PCIe. Сузить это окно нельзя, его
+    // можно только убрать.
+    //
+    // ПОЧЕМУ ВЫБРАН ОТКАЗ ОТ ДАННЫХ, А НЕ БОРЬБА С ГОНКОЙ: per-core
+    // utilisation — это ОПТИМИЗАЦИЯ раскладки процессов, а живучесть
+    // root'а — нет. Прямое указание пользователя по этому проекту:
+    // "главное стабильность, а не скорость". Платить зависанием всей
+    // системы за процент занятости ядра — обмен не в ту сторону.
+    //
+    // ЧТО БАЛАНСИРОВКА ТЕРЯЕТ И ЧТО СОХРАНЯЕТ. Теряет: ядра 1-3 остаются
+    // без данных (core_enabled = false), то есть ИСТОЧНИКОМ переноса
+    // выбраны быть не могут — для этого нужны измерения. Сохраняет
+    // главное: ядро 0 root считает САМ, без всякого IPC
+    // (seL4_BenchmarkGetThreadUtilisation читает поля TCB, проверено по
+    // kernel/src/benchmark/benchmark.c), а разгрузка ядра 0 и есть
+    // основная работа балансировщика — именно там живут root, шелл и
+    // всё, что спавнится.
+    //
+    // КАК ВЕРНУТЬ ДАННЫЕ ПРАВИЛЬНО, если они понадобятся: не спрашивать
+    // драйвер, а дать ему ПУБЛИКОВАТЬ свои idle/total в собственный слот
+    // страницы состояния (место там есть), и читать их обычной загрузкой
+    // — ровно тем же приёмом, которым уже решены PARKED, прогресс шага и
+    // признак живости root'а. Тогда зависший драйвер просто перестаёт
+    // обновлять свои числа, и это видно, а не смертельно.
+    constexpr bool BALANCE_POLL_CORES_BY_IPC = false;
+    for (int c = 1; BALANCE_POLL_CORES_BY_IPC && c < 4; c++) {
         for (int i = 1; i < 256; i++) {
             if (!pcbs[i].active || pcbs[i].core != c) continue;
             int d = pcbs[i].is_driver;
+            // issuse.txt №9 — ЗВОНИТЬ ТОЛЬКО ПРИПАРКОВАННОМУ.
+            // НАЙДЕНО НА ЖЕЛЕЗЕ 2026-11-09: метка живости показала, что root
+            // стабильно встаёт в обработчике SYS_BALANCE, а единственные
+            // блокирующие вызовы в нём без всякой защиты — вот эти, к
+            // представителю ядра. Драйвер, зависший на стопоре PCIe, на IPC
+            // не ответит НИКОГДА, и seL4_Call к нему вешает root навсегда —
+            // ровно то правило, которое в root_usb_full_reset() уже
+            // записано словами ("IPC к нему сейчас повесил бы root").
+            // Снимок загрузки — вещь необязательная: без данных по ядру
+            // честнее оставить его невключённым, чем положить всю систему
+            // ради процента занятости.
+            if (d >= 1 && d <= 6 && !driver_is_parked(d)) continue;
+            // Метка с is_driver представителя: если вызов всё же окажется
+            // блокирующим по другой причине, в логе будет видно, к кому.
+            root_step(ROOT_STEP_BAL_RESET_REP | ((seL4_Word)d << ROOT_STEP_SYSCALL_SHIFT));
             if (d == 1) {
                 seL4_SetMR(0, SYS_BENCHMARK_RESET_LOCAL);
                 seL4_Call(console_ep, seL4_MessageInfo_new(0, 0, 0, 1));
@@ -1241,6 +1411,7 @@ static void collect_load_snapshot(LoadSnapshot &snap, seL4_CPtr console_ep, seL4
 
     seL4_BenchmarkResetLog();
 
+    root_step(ROOT_STEP_BAL_SLEEP); // issuse.txt №9
     seL4_SetMR(0, 8); // SYS_SLEEP_MS (см. shell.cpp/sys_sleep) — root как обычный клиент timer_ep
     seL4_SetMR(1, 100);
     seL4_Call(timer_ep, seL4_MessageInfo_new(0, 0, 0, 2));
@@ -1260,11 +1431,17 @@ static void collect_load_snapshot(LoadSnapshot &snap, seL4_CPtr console_ep, seL4
     // (BENCHMARK_TOTAL_UTILISATION всегда от ВЫЗЫВАЮЩЕГО, не от того, чей
     // TCB спрашивают) — просим ТОГО ЖЕ представителя финализировать и
     // отдать СВОЙ честный idle/total (см. SYS_BENCHMARK_FINALIZE_LOCAL).
-    for (int c = 1; c < 4; c++) {
+    for (int c = 1; BALANCE_POLL_CORES_BY_IPC && c < 4; c++) {
         if (!snap.core_enabled[c] || representative[c] < 0) continue;
         int i = representative[c];
         int d = pcbs[i].is_driver;
         seL4_Word idle_local = 0, total_local = 0;
+        // issuse.txt №9 — тот же гейт, что и на сбросе выше. Драйвер мог
+        // зависнуть ЗА те 100 мс, что мы спали между сбросом и
+        // финализацией, — окно небольшое, но стопор PCIe приходит именно
+        // так: внезапно и посреди чужой операции.
+        if (d >= 1 && d <= 6 && !driver_is_parked(d)) { snap.core_enabled[c] = false; continue; }
+        root_step(ROOT_STEP_BAL_FINAL_REP | ((seL4_Word)d << ROOT_STEP_SYSCALL_SHIFT)); // issuse.txt №9
         if (d == 1) {
             seL4_SetMR(0, SYS_BENCHMARK_FINALIZE_LOCAL);
             seL4_Call(console_ep, seL4_MessageInfo_new(0, 0, 0, 1));
@@ -1395,6 +1572,154 @@ static inline uint32_t pcie_rgr1_read() {
 static inline void pcie_rgr1_write(uint32_t val) {
     *(volatile uint32_t*)(PLAT_PCIE_RGR1_ROOT_VADDR + PCIE_RGR1_SW_INIT_1_OFFSET) = val;
 }
+// --- Управление питанием линка PCIe (ASPM/L1SS) ---
+//
+// ЗАЧЕМ ЗАВОДИЛОСЬ. Живой отказ 2026-09-12, снятый JTAG'ом: линк "поднят"
+// (PHYLINKUP+DL_ACTIVE), ошибок у моста нет, VL805 отвечает на
+// конфигурационные чтения — но обмен встал в ОБЕ стороны: ядро ждёт
+// завершения своей записи в регистр контроллера, а у самого контроллера
+// в Device Status выставлен Transactions Pending. Картина похожа на
+// линк, ушедший в состояние пониженного потребления и не сумевший
+// проснуться, поэтому ASPM и L1SS были первым подозреваемым.
+//
+// ЧЕМ КОНЧИЛОСЬ ТОГДА. Гипотеза была объявлена закрытой логом того же
+// дня: печать показала нули на обоих концах, "выключать нечего", и запись
+// убрали. Настоящая причина зависания оказалась другой — см. issuse.txt
+// №9 (сочетание SuperSpeed-обмена за хабом и опроса Full Speed
+// клавиатуры).
+//
+// ПОЧЕМУ ЗАПИСЬ ВЕРНУЛИ (issuse.txt №13, 2026-11-07/09). Посылка "всё и
+// так ноль" ОПРОВЕРГНУТА живым логом: "VL805 ASPM Control = 3" — включены
+// и L0s, и L1. Значение НЕ СТАБИЛЬНО между загрузками (11-07 читался 3,
+// 11-08 во всех загрузках 0), и разница, судя по логам, в том, что успел
+// сделать U-Boot. Отсюда два следствия: выключать есть что, и писать надо
+// безусловно, а не "если увидели ненулевое" — иначе мы снова зависим от
+// предыстории загрузки.
+//
+// ЧЕГО ПО-ПРЕЖНЕМУ НЕ ДЕЛАЕМ, И ЭТО НЕ ОСТОРОЖНОСТЬ, А ОПЫТ:
+//   * в конфиг МОСТА не пишем вовсе. У BCM2711 за смещением 0x100 в этом
+//     окне лежат приватные регистры Root Complex (в ядре Raspberry Pi —
+//     PCIE_RC_CFG_PRIV1_* = 0x43c/0x4dc, PCIE_RC_TL_VDM_CTL0 = 0xa20), и
+//     прежняя запись обошлась безвредно только потому, что прочитанное
+//     значение не имело битов маски. У моста ASPM Control и так ноль во
+//     всех прогонах — писать там нечего и незачем;
+//   * CLKREQ у моста не трогаем: попытка снять этот бит в сентябре
+//     сделала ХУЖЕ (зависание сразу после загрузки), откачено;
+//   * ASPM не считаем лечением №9 — плата вставала и при нулевом ASPM.
+//     Это устранение известной неопределённости, не более.
+constexpr uint32_t PCI_CAP_ID_PCIE          = 0x10u;
+constexpr uint32_t PCI_EXT_CAP_ID_L1SS      = 0x001Eu;
+constexpr uint32_t PCIE_LINK_CONTROL_OFFSET = 0x10u;   // от начала PCIe capability
+constexpr uint32_t PCIE_ASPM_CONTROL_MASK   = 0x3u;    // Link Control [1:0]
+constexpr uint32_t PCIE_L1SS_CONTROL1_OFFSET = 0x08u;  // от начала L1SS capability
+constexpr uint32_t PCIE_L1SS_ENABLE_MASK     = 0xFu;   // Control1 [3:0]
+// Два способа добраться до конфигурации: у моста (шина 0) — прямо по
+// базе, у VL805 (шина 1) — через окно ECAM. См. комментарий у записи
+// Command выше: для шины 0 окно ECAM не работает вообще.
+static uint32_t pcie_cfg_read(bool bridge, uint32_t off) {
+    if (bridge) return *(volatile uint32_t*)(PLAT_PCIE_RC_TYPE1_ROOT_VADDR + off);
+    return *(volatile uint32_t*)(PLAT_PCIE_CFG_DATA_ROOT_VADDR + off);
+}
+
+// issuse.txt №13 — запись ТОЛЬКО в конфиг УСТРОЙСТВА (VL805, шина 1).
+// Параметра bridge здесь нет НАМЕРЕННО, и это не экономия: писать в конфиг
+// моста запрещено (см. шапку блока — за 0x100 у BCM2711 лежат приватные
+// регистры Root Complex, а попытка снять CLKREQ у моста уже однажды сделала
+// хуже). Отсутствие самой возможности надёжнее любого комментария.
+static void pcie_dev_cfg_write(uint32_t off, uint32_t val) {
+    *(volatile uint32_t*)(PLAT_PCIE_CFG_DATA_ROOT_VADDR + off) = val;
+}
+
+// Обход списка обычных capability (начало — указатель по offset 0x34).
+static uint32_t pcie_find_cap(bool bridge, uint32_t cap_id) {
+    uint32_t off = pcie_cfg_read(bridge, 0x34) & 0xFCu;
+    for (int guard = 0; guard < 48 && off >= 0x40 && off != 0; guard++) {
+        uint32_t hdr = pcie_cfg_read(bridge, off);
+        if ((hdr & 0xFFu) == cap_id) return off;
+        off = (hdr >> 8) & 0xFCu;
+    }
+    return 0;
+}
+
+// Обход списка РАСШИРЕННЫХ capability (начинается с 0x100).
+static uint32_t pcie_find_ext_cap(bool bridge, uint32_t cap_id) {
+    uint32_t off = 0x100;
+    for (int guard = 0; guard < 48 && off >= 0x100 && off != 0; guard++) {
+        uint32_t hdr = pcie_cfg_read(bridge, off);
+        if (hdr == 0 || hdr == 0xFFFFFFFFu) return 0;
+        if ((hdr & 0xFFFFu) == cap_id) return off;
+        off = (hdr >> 20) & 0xFFCu;
+    }
+    return 0;
+}
+
+// Читает, печатает и — ТОЛЬКО У УСТРОЙСТВА — выключает ASPM.
+// issuse.txt №13: перевод блока в режим "только чтение" (2026-09-12) был
+// сделан по НЕВЕРНОЙ ПОСЫЛКЕ "выключать нечего, всё и так ноль". Посылка
+// опровергнута живым логом 2026-11-07: "VL805 ASPM Control = 3", то есть
+// включены И L0s, И L1. Значение не стабильно между загрузками (11-07
+// читался 3, 11-08 во всех загрузках 0) — похоже, зависит от того, что
+// успел сделать U-Boot. Именно поэтому записи "по значению" недостаточно:
+// надо писать всегда, а не только когда увидели ненулевое.
+// Главной причиной зависаний ASPM не выглядит (плата вставала и при 0),
+// так что это не лечение №9, а устранение известной неопределённости.
+static void pcie_aspm_check_and_disable(bool bridge, const char *who) {
+    uint32_t cap = pcie_find_cap(bridge, PCI_CAP_ID_PCIE);
+    if (cap == 0) {
+        uart_puts("[ROOT] PCIe ASPM: у "); uart_puts(who); uart_puts(" не нашёл PCIe capability — пропускаю.\n");
+        return;
+    }
+    // Нас интересуют младшие 16 бит (Link Control); старшие — Link Status
+    // с RW1C-битами, их не трогаем вовсе, раз ничего не пишем.
+    uint32_t lnkctl = pcie_cfg_read(bridge, cap + PCIE_LINK_CONTROL_OFFSET) & 0xFFFFu;
+    uart_puts("[ROOT] PCIe ASPM: "); uart_puts(who); uart_puts(" ASPM Control = ");
+    uart_puthex(lnkctl & PCIE_ASPM_CONTROL_MASK);
+    uart_puts(lnkctl & PCIE_ASPM_CONTROL_MASK ? " (ВКЛЮЧЕН — выключаю, issuse.txt №13)\n" : " (выключен)\n");
+
+    // Расширенные capability и ЗАПИСЬ — ТОЛЬКО у устройства. У моста за
+    // 0x100 в этом окне лежат приватные регистры Root Complex, и обход
+    // списка там читает не то, чем притворяется (см. шапку блока).
+    if (bridge) return;
+
+    // issuse.txt №13 — возвращаем выключение, снятое по неверной посылке.
+    // Пишем БЕЗУСЛОВНО: значение плавает между загрузками, и "писать
+    // только если прочитали ненулевое" означало бы снова зависеть от того,
+    // что успел сделать U-Boot. Старшие 16 бит (Link Status) содержат
+    // RW1C-биты, поэтому пишем их НУЛЯМИ — иначе обратная запись
+    // прочитанного значения сбросила бы чужие флаги ошибок линка.
+    if (lnkctl & PCIE_ASPM_CONTROL_MASK) {
+        pcie_dev_cfg_write(cap + PCIE_LINK_CONTROL_OFFSET, lnkctl & ~PCIE_ASPM_CONTROL_MASK);
+        uint32_t after = pcie_cfg_read(bridge, cap + PCIE_LINK_CONTROL_OFFSET) & 0xFFFFu;
+        uart_puts("[ROOT] PCIe ASPM: VL805 ASPM Control после записи = ");
+        uart_puthex(after & PCIE_ASPM_CONTROL_MASK);
+        uart_puts((after & PCIE_ASPM_CONTROL_MASK) ? " — ЗАПИСЬ НЕ ПРИНЯЛАСЬ\n" : " (выключен)\n");
+    }
+    uint32_t l1ss = pcie_find_ext_cap(bridge, PCI_EXT_CAP_ID_L1SS);
+    if (l1ss != 0) {
+        uint32_t ctl1 = pcie_cfg_read(bridge, l1ss + PCIE_L1SS_CONTROL1_OFFSET);
+        uart_puts("[ROOT] PCIe ASPM: "); uart_puts(who); uart_puts(" L1SS разрешения = ");
+        uart_puthex(ctl1 & PCIE_L1SS_ENABLE_MASK);
+        uart_puts(ctl1 & PCIE_L1SS_ENABLE_MASK ? " (ВКЛЮЧЕНЫ — выключаю, issuse.txt №13)\n" : " (выключены)\n");
+        // L1SS у ЭТОГО VL805 вообще не нашёлся ни в одном прогоне, так что
+        // ветка рассчитана на другой экземпляр/прошивку. Пишем только если
+        // разрешения реально выставлены: capability тут редкая, и трогать
+        // её без нужды незачем.
+        if (ctl1 & PCIE_L1SS_ENABLE_MASK) {
+            pcie_dev_cfg_write(l1ss + PCIE_L1SS_CONTROL1_OFFSET, ctl1 & ~PCIE_L1SS_ENABLE_MASK);
+        }
+    }
+}
+
+// Разовый отчёт на холодной загрузке. После сброса шины не зовётся:
+// восстанавливать нечего (мы ничего и не меняли), а лишние обращения к
+// конфигу сразу после fundamental reset — ровно то, чего этот драйвер
+// старается избегать.
+static void pcie_aspm_check_and_disable_both_ends() {
+    *(volatile uint32_t*)(PLAT_PCIE_RGR1_ROOT_VADDR + PCIE_EXT_CFG_INDEX_PAGE_OFFSET) = MBOX_XHCI_RESET_DEV_ADDR;
+    pcie_aspm_check_and_disable(false, "VL805");
+    pcie_aspm_check_and_disable(true,  "мост");
+}
+
 static inline uint32_t pcie_hard_debug_read() {
     return *(volatile uint32_t*)(PLAT_PCIE_RC_MISC_ROOT_VADDR + PCIE_MISC_HARD_PCIE_HARD_DEBUG_OFFSET);
 }
@@ -1704,6 +2029,11 @@ static bool root_pcie_fundamental_reset(seL4_CPtr timer_ep) {
     // контрольная точка E: последнее наше обращение к конфиг-
     // пространству VL805 в этой функции — сразу после записи Command.
     pcie_debug_vl805_devstatus("[ROOT]   DIAG Device Status VL805 (E: после записи Command, конец функции) = ");
+    // Здесь раньше повторно "выключался" ASPM после сброса. Убрано:
+    // выключать нечего (он и так выключен на обоих концах, доказано
+    // живым логом — см. шапку pcie_aspm_check_and_disable_both_ends), а лишние
+    // обращения к конфигу сразу после fundamental reset ничем не
+    // оправданы.
     // контрольная точка H — RBUS-таймаут в конце функции: если
     // отличается от G, bridge software init (или что-то ещё в этой
     // последовательности) реально его меняет.
@@ -1916,7 +2246,17 @@ static int spawn_process(const char* name, char* elf_data, unsigned long elf_siz
                          // PCIE_EXT_CFG_INDEX она НЕ переустанавливает сама,
                          // полагаясь на то, что root уже выставил его перед
                          // forward'ом RESTART и больше никто его не меняет).
-                         seL4_CPtr pcie_cfg_data_frame_param = 0) {
+                         seL4_CPtr pcie_cfg_data_frame_param = 0,
+                         // Капа на приёмный EP gpio_driver, выдаётся
+                         // КЛИЕНТАМ (шеллу), а не самому драйверу: драйвер
+                         // получает свой EP через BOOT_GPIO_EP в ветке
+                         // is_driver == 7. Добавлен последним и со
+                         // значением по умолчанию — ни один существующий
+                         // вызов spawn_process() от этого не меняется (у
+                         // функции пятьдесят с лишним позиционных
+                         // аргументов, и любая вставка в середину — это
+                         // тихий сдвиг всех следующих).
+                         seL4_CPtr gpio_cmd_ep_param = 0) {
 
     char *elf_file = elf_data;
     if (!elf_file) {
@@ -1985,6 +2325,7 @@ static int spawn_process(const char* name, char* elf_data, unsigned long elf_siz
     seL4_Word local_liveness_ntfn = 25; // Фаза 3b: капа-"я жив" (только для is_driver 3/4/5/6, см. liveness_ntfn_param)
     seL4_Word local_blk_liveness_tick = 26; // Фаза 3b: тик для blk_driver (только для timer_driver, см. blk_liveness_tick_param)
     seL4_Word local_root_wd_tick = 27; // тик heartbeat-watchdog'а root'а (только для timer_driver, см. g_root_watchdog_tick_badged)
+    seL4_Word local_gpio_cmd_ep = 28;  // капа на EP gpio_driver у КЛИЕНТА (шелл), см. gpio_cmd_ep_param
 
     check_err(seL4_CNode_Copy(child_cnode, local_syscall_ep, 8, root_cnode, badged_ep, seL4_WordBits, seL4_AllRights), "Copy syscall ep");
 
@@ -2029,6 +2370,7 @@ static int spawn_process(const char* name, char* elf_data, unsigned long elf_siz
     if (mmc_irq_handler_param != 0) check_err(seL4_CNode_Copy(child_cnode, local_mmc_irq_handler, 8, root_cnode, mmc_irq_handler_param, seL4_WordBits, seL4_AllRights), "Copy mmc irq handler (blk self-ack)");
     if (vfs_mutex_ntfn_param != 0) check_err(seL4_CNode_Copy(child_cnode, local_vfs_mutex_ntfn, 8, root_cnode, vfs_mutex_ntfn_param, seL4_WordBits, seL4_AllRights), "Copy vfs_mutex_ntfn");
     if (usb_cmd_recv_ep_param != 0) check_err(seL4_CNode_Copy(child_cnode, local_usb_recv_ep, 8, root_cnode, usb_cmd_recv_ep_param, seL4_WordBits, seL4_AllRights), "Copy usb recv ep");
+    if (gpio_cmd_ep_param != 0) check_err(seL4_CNode_Copy(child_cnode, local_gpio_cmd_ep, 8, root_cnode, gpio_cmd_ep_param, seL4_WordBits, seL4_AllRights), "Copy gpio cmd ep");
     if (liveness_ntfn_param != 0) check_err(seL4_CNode_Copy(child_cnode, local_liveness_ntfn, 8, root_cnode, liveness_ntfn_param, seL4_WordBits, seL4_AllRights), "Copy liveness ntfn");
     if (blk_liveness_tick_param != 0) check_err(seL4_CNode_Copy(child_cnode, local_blk_liveness_tick, 8, root_cnode, blk_liveness_tick_param, seL4_WordBits, seL4_AllRights), "Copy blk liveness tick ntfn");
     // Тик heartbeat-watchdog'а root'а — только timer_driver (см.
@@ -2317,7 +2659,7 @@ static int spawn_process(const char* name, char* elf_data, unsigned long elf_siz
     // выше) — но тот же процесс теперь дополнительно читает термодатчик AVS
     // RO thermal, который MMIO-регистр как обычно, поэтому hw_frame для
     // timer_driver больше не всегда 0 (см. avs_frame выше).
-    if (hw_frame != 0 && (is_driver == 1 || is_driver == 2 || is_driver == 3 || is_driver == 4 || is_driver == 5 || is_driver == 6)) { // Any driver with real MMIO
+    if (hw_frame != 0 && (is_driver == 1 || is_driver == 2 || is_driver == 3 || is_driver == 4 || is_driver == 5 || is_driver == 6 || is_driver == 7)) { // Any driver with real MMIO
         seL4_CPtr drv_pud = alloc_and_track_cap(alloc, pcb);
         seL4_CPtr drv_pd  = alloc_and_track_cap(alloc, pcb);
         seL4_CPtr drv_pt  = alloc_and_track_cap(alloc, pcb);
@@ -2329,6 +2671,7 @@ static int spawn_process(const char* name, char* elf_data, unsigned long elf_siz
                              (is_driver == 2) ? PLAT_AVS_VADDR :
                              (is_driver == 5) ? PLAT_WIFI_SDIO_VADDR :
                              (is_driver == 6) ? PLAT_XHCI_VADDR : // Фаза 14 (USB) — собственное 2MB-окно, см. platform.h
+                             (is_driver == 7) ? PLAT_I2C1_VADDR : // gpio_driver: регистры BSC1, см. platform.h
                              ((is_driver == 3) ? PLAT_EMMC_VADDR : PLAT_GENET_VADDR);
 
         seL4_ARM_PageUpperDirectory_Map(drv_pud, child_vspace, hw_vaddr, (seL4_ARM_VMAttributes)0);
@@ -2390,7 +2733,12 @@ static int spawn_process(const char* name, char* elf_data, unsigned long elf_siz
         // (RPI4_GPIO_PADDR, одна страница), тот же приём, что DMA-страницы
         // выше — Page_Map поверх уже созданной для is_driver==3 иерархии
         // drv_pud/drv_pd/drv_pt, отдельная PUD/PD/PT не нужна.
-        if (is_driver == 3 && gpio_frame_param != 0) {
+        // is_driver == 7 (gpio_driver) — ОСНОВНОЙ владелец блока; 3
+        // (blk_driver) получает тот же фрейм ради одного ACT LED через
+        // h/gpio.h. Оба пишут в GPFSEL только свои пины, но настоящая
+        // защита от гонки — не это, а то, что blk_driver трогает ровно
+        // GPIO42, которого gpio_driver по своей инициативе не касается.
+        if ((is_driver == 3 || is_driver == 7) && gpio_frame_param != 0) {
             seL4_CPtr gpio_child = alloc_and_track_cap(alloc, pcb);
             check_err(seL4_CNode_Copy(root_cnode, gpio_child, seL4_WordBits,
                                       root_cnode, gpio_frame_param, seL4_WordBits, seL4_AllRights), "Copy GPIO Frame Cap");
@@ -2508,20 +2856,26 @@ static int spawn_process(const char* name, char* elf_data, unsigned long elf_siz
 
         // issuse.txt №74, часть "б" — общая страница состояния драйверов
         // (см. g_driver_state_frame выше, h/driver_state.h). Одна и та же
-        // физическая страница у всех шести драйверов, у каждого свой слот
+        // физическая страница у всех драйверов (их семь: is_driver 1..7),
+        // у каждого свой слот
         // по индексу is_driver; usb_driver'у — по своему адресу, т.к. у неё
         // отдельное 2MB-окно (drv_pud/pd/pt уже созданы выше в обоих
-        // случаях, дополнительная иерархия не нужна). Некэшируемо
-        // ((seL4_ARM_VMAttributes)0) — тот же приём, что у всех страниц
-        // выше в этом блоке: root читает эти слова с другого ядра, и
-        // возиться с кэш-обслуживанием на каждый опрос незачем.
+        // случаях, дополнительная иерархия не нужна).
+        // КЭШИРУЕМО (seL4_ARM_Default_VMAttributes) — исправление
+        // issuse.txt №41 от 2026-11-08. Обоснование целиком и разбор двух
+        // зависаний — у создания g_driver_state_frame в main(); коротко:
+        // "некэшируемо" в этом ядре означает DEVICE_nGnRnE, то есть
+        // строгий порядок относительно устройств, и доступ к этой
+        // странице вставал за зависшей транзакцией xHCI, унося за собой
+        // большой замок ядра и всю плату. Атрибут ОБЯЗАН совпадать с
+        // root'овским отображением той же страницы.
         if (g_driver_state_frame != 0) {
             uintptr_t drv_state_vaddr = (is_driver == 6) ? PLAT_DRIVER_STATE_USB_VADDR : PLAT_DRIVER_STATE_VADDR;
             seL4_CPtr drv_state_child = alloc_and_track_cap(alloc, pcb);
             check_err(seL4_CNode_Copy(root_cnode, drv_state_child, seL4_WordBits,
                                       root_cnode, g_driver_state_frame, seL4_WordBits, seL4_AllRights), "Copy Driver State Frame Cap");
             check_err(seL4_ARM_Page_Map(drv_state_child, child_vspace, drv_state_vaddr,
-                                        seL4_AllRights, (seL4_ARM_VMAttributes)0), "Map Driver State Page to Driver");
+                                        seL4_AllRights, seL4_ARM_Default_VMAttributes), "Map Driver State Page to Driver");
             child_ipc_ptr->msg[BOOT_DRIVER_STATE_PRESENT] = 1;
             // Слот драйвера обнуляем в BUSY ПРЯМО СЕЙЧАС, из root'а: между
             // этим моментом и первым driver_state_init() внутри самого
@@ -2529,7 +2883,7 @@ static int spawn_process(const char* name, char* elf_data, unsigned long elf_siz
             // обязан честно говорить "занят" (иначе после респавна там
             // остался бы PARKED от прошлой инкарнации, и root счёл бы
             // безопасным суспендить процесс посреди инициализации железа).
-            if (g_driver_state_page != nullptr && is_driver >= 1 && is_driver <= 6) {
+            if (g_driver_state_page != nullptr && is_driver >= 1 && is_driver <= 7) {
                 g_driver_state_page[(seL4_Word)is_driver * (DRIVER_STATE_SLOT_STRIDE / sizeof(seL4_Word))] = DRIVER_STATE_BUSY;
             }
         }
@@ -2652,6 +3006,17 @@ static int spawn_process(const char* name, char* elf_data, unsigned long elf_siz
             }
             // Фаза 3b: капа-"я жив" — см. common.h/BOOT_USB_LIVENESS_NTFN_CAP.
             child_ipc_ptr->msg[BOOT_USB_LIVENESS_NTFN_CAP] = (liveness_ntfn_param != 0) ? local_liveness_ntfn : 0;
+        } else if (is_driver == 7) { // gpio_driver — GPIO + I2C1
+            child_ipc_ptr->msg[BOOT_CONSOLE_EP] = local_console_ep;
+            // timer_ep нужен не для сна, а чтобы спросить у timer_driver
+            // частоту core clock через mailbox (SYS_GET_CLOCK_RATE): без
+            // неё нельзя посчитать делитель I2C. См. gpio_driver.cpp.
+            child_ipc_ptr->msg[BOOT_TIMER_EP] = local_timer_ep;
+            // Слот тот же, что у usb_driver (local_usb_recv_ep): это
+            // просто ячейка cspace под "мой приёмный EP", и заводить под
+            // неё второй параметр spawn_process() не за чем — у функции и
+            // так пятьдесят позиционных аргументов.
+            child_ipc_ptr->msg[BOOT_GPIO_EP] = local_usb_recv_ep;
         }
 
     } else {
@@ -2667,6 +3032,10 @@ static int spawn_process(const char* name, char* elf_data, unsigned long elf_siz
         if (is_driver == 0 || is_driver == 253) {
             child_ipc_ptr->msg[BOOT_VFS_MUTEX_NTFN_CAP] = (vfs_mutex_ntfn_param != 0) ? local_vfs_mutex_ntfn : 0;
         }
+        // Доступ к GPIO/I2C — только тем, кому его дали параметром
+        // (сейчас это шелл). Остальным ноль, и команда просто скажет,
+        // что драйвер недоступен.
+        child_ipc_ptr->msg[BOOT_GPIO_EP] = (gpio_cmd_ep_param != 0) ? local_gpio_cmd_ep : 0;
         // Milestone 9 (Фаза 14, закрытие) — та же капа, что BOOT_BLK_EP
         // выше, но на usb_driver'ов VFS-диспетчер (см.
         // usb_storage_ep_param). 0, если параметр не передан (остальные
@@ -2832,6 +3201,16 @@ static bool driver_is_parked(int is_driver) {
     return driver_state_read(is_driver) == DRIVER_STATE_PARKED;
 }
 
+// "Сейчас" в миллисекундах от timer_driver. Отдельный хелпер, потому что
+// этот же приём (SYS_GET_UPTIME) повторяется в root'е в полудюжине мест, и
+// дублировать его ещё раз только ради одной метки времени незачем.
+static seL4_Word root_now_ms(seL4_CPtr timer_ep) {
+    root_step(ROOT_STEP_TIMER_CALL); // issuse.txt №9
+    seL4_SetMR(0, 4); // SYS_GET_UPTIME
+    seL4_Call(timer_ep, seL4_MessageInfo_new(0, 0, 0, 1));
+    return seL4_GetMR(0);
+}
+
 // Слово слота по индексу (см. common.h/DRIVER_STATE_WORD_*).
 static seL4_Word driver_state_word(int is_driver, int word) {
     if (g_driver_state_page == nullptr) return 0;
@@ -2844,6 +3223,7 @@ static seL4_Word driver_state_word(int is_driver, int word) {
 // восстанавливаем ЕГО ЖЕ (is_driver==2) или timer_ep недоступен, ждать
 // нечем, честно возвращаем текущее состояние без сна.
 static bool wait_for_driver_parked(int is_driver, seL4_CPtr timer_ep, seL4_Word budget_ms) {
+    root_step(ROOT_STEP_WAIT_PARKED); // issuse.txt №9
     if (driver_is_parked(is_driver)) return true;
     if (timer_ep == 0 || is_driver == 2) return false;
     seL4_Word waited = 0;
@@ -3032,7 +3412,7 @@ static bool usb_bus_stalled_suspect(seL4_CPtr timer_ep) {
 }
 
 static bool driver_reports_steps(int is_driver) {
-    return is_driver == 6; // пока только usb_driver
+    return is_driver == 6 || is_driver == 7; // usb_driver и gpio_driver
 }
 
 static bool process_is_migratable(int pid) {
@@ -3071,6 +3451,20 @@ constexpr seL4_Word USB_RESET_NO_MAILBOX   = (seL4_Word)-4;
 constexpr seL4_Word USB_RESET_DRIVER_STUCK = (seL4_Word)-5;
 
 static seL4_Word root_usb_full_reset(seL4_CPtr timer_ep, seL4_CPtr usb_cmd_ep) {
+    // issuse.txt №9 — УЧЁТ СБРОСОВ ЖИВЁТ ЗДЕСЬ, А НЕ У ВЫЗЫВАЮЩИХ.
+    // На прошлом шаге я поставил счётчик и метку времени в ОДНОЙ из двух
+    // точек вызова, и предохранитель снова не сработал: второй путь
+    // (главный цикл watchdog'а) метку не обновлял, условие "прошло больше
+    // 20 с" выполнялось само по себе, и счётчик обнулялся. Поэтому учёт
+    // перенесён внутрь самой операции — забыть его при добавлении
+    // третьего вызывающего теперь невозможно.
+    g_usb_reset_attempts++;
+    g_usb_last_reset_ms = root_now_ms(timer_ep);
+    // Метку шага ставим ПОСЛЕ получения времени, а не до: root_now_ms()
+    // сама метит себя как ROOT_STEP_TIMER_CALL, и прежний порядок стирал
+    // отметку "я в сбросе шины" — зависни root здесь, диагностика
+    // показала бы вызов к таймеру вместо настоящего места.
+    root_step(ROOT_STEP_USB_RESET); // issuse.txt №9
     // Шаг 1. Заморозить usb_driver, если он в состоянии нас услышать.
     // Зачем вообще: без этого PM_WDOG срабатывал на КАЖДОМ вызове —
     // usb_driver продолжал свой heartbeat-опрос xHCI MMIO
@@ -3270,6 +3664,7 @@ static void generic_recover_process(int pid, seL4_CPtr ep, seL4_CPtr med_ep, Psy
                                     bool target_faulted = false) {
     if (pid <= 0 || pid >= 256 || !pcbs[pid].active)
         return;
+    root_step(ROOT_STEP_RECOVER); // issuse.txt №9
 
     // 1. Копируем метаданные упавшего процесса во временный буфер
     ProcessControlBlock meta = pcbs[pid];
@@ -3317,14 +3712,71 @@ static void generic_recover_process(int pid, seL4_CPtr ep, seL4_CPtr med_ep, Psy
     }
 
     if (usb_bus_stalled_suspect(timer_ep)) {
+        // issuse.txt №9 — ПРЕДОХРАНИТЕЛЬ ПРИНАДЛЕЖИТ ОПЕРАЦИИ, А НЕ ДРАЙВЕРУ.
+        // НАЙДЕНО НА ЖЕЛЕЗЕ 2026-11-09: предел подряд идущих полных сбросов
+        // шины (USB_RESET_MAX_CONSECUTIVE) проверялся ТОЛЬКО в ветке
+        // восстановления usb_driver. А восстанавливали здесь net_driver — и
+        // сбросы пошли по кругу без всякого предела. Лог показал это
+        // однозначно: четыре перезагрузки из четырёх оканчивались на
+        // "Emergency recovery initiated for PID: 4 (net_driver)", то есть
+        // плата умирала внутри очередного сброса. Прежнее наблюдение "три
+        // подряд fundamental reset оставляют VL805 хрупким" тут и
+        // реализуется.
+        // Мёртвый net_driver лучше мёртвой платы: исчерпали предел — не
+        // сбрасываем шину вовсе и честно отменяем восстановление.
+        if (g_usb_reset_attempts >= USB_RESET_MAX_CONSECUTIVE) {
+            uart_puts("[WATCHDOG] PCIe-шина застопорена, но подряд идущих полных сбросов уже ");
+            uart_putdec(g_usb_reset_attempts);
+            uart_puts(" — больше не сбрасываю. Восстановление "); uart_puts(meta.name);
+            uart_puts(" ОТМЕНЕНО, система остаётся жива. Поможет `usbreset`/`recover usb_driver` вручную либо перезагрузка платы.\n");
+            return;
+        }
         uart_puts("[WATCHDOG] PCIe-шина похоже застопорена (usb_driver замер на шаге \"");
         uart_puts(usb_step_name(driver_state_word(6, DRIVER_STATE_WORD_STEP)));
         uart_puts("\"). Разрушать VSpace сейчас НЕЛЬЗЯ — dsb sy в deleteASID заморозил бы ядро ОС целиком. Сбрасываю шину первым делом.\n");
-        root_usb_full_reset(timer_ep, g_usb_cmd_ep);
+        // Счётчик и метку времени ведёт сама root_usb_full_reset() — см.
+        // её начало и объяснение, почему учёт там, а не здесь.
+        seL4_Word stall_reset = root_usb_full_reset(timer_ep, g_usb_cmd_ep);
         // Отсчёт прогресса начинаем заново: сброс либо оживил драйвер,
         // либо нет — решать это будет следующий тик watchdog'а, а не
         // этот, уже устаревший, замер.
         g_driver_progress_seen_ms[6] = 0;
+        // issuse.txt №41 — НАЙДЕНО НА ЖЕЛЕЗЕ 2026-11-08, этот путь убивал
+        // плату. Раньше статус сброса здесь ОТБРАСЫВАЛСЯ, и дальше шло
+        // обычное восстановление: reap_clone_threads_of ->
+        // release_vfs_lock_if_held_by -> цикл по cap_tracker с
+        // seL4_CNode_Revoke/Delete корня VSpace, то есть deleteASID, то
+        // есть `dsb sy` — ровно та инструкция, про которую три строки
+        // выше написано, что при застопоренной шине она заморозит ядро
+        // целиком. Защита существовала ТОЛЬКО для is_driver == 6 (ветка
+        // выше), а восстанавливали мы здесь blk_driver — и он шёл в
+        // ловушку беспрепятственно.
+        // Живой лог: "Emergency recovery initiated for PID: 3
+        // (blk_driver)" -> "PCIe-шина похоже застопорена" -> сброс шины
+        // -> "usb_driver недоступен по IPC" -> ТИШИНА 18.5 с -> U-Boot.
+        // То есть root умирал молча прямо здесь, и плату поднимал
+        // PM_WDOG. Ни "ОТМЕНЕНО", ни одной строки дальше не печаталось.
+        //
+        // Проверять повторным usb_bus_stalled_suspect() НЕЛЬЗЯ: строкой
+        // выше мы сами обнулили g_driver_progress_seen_ms[6], а функция
+        // при нуле возвращает false — то есть "стопор прошёл" она
+        // соврала бы всегда. Честный признак — статус самого сброса.
+        //
+        // Драйвер при этом НЕ трогаем вовсе: ни Suspend, ни снос капа.
+        // Suspend над потоком на ДРУГОМ ядре уходит в ipi_wait() без
+        // таймаута и вешает root навсегда (issuse.txt №73) — именно для
+        // этого ниже и существует prepare_driver_for_suspend(). Просто
+        // выходим: драйвер остаётся как есть, следующий тик watchdog'а
+        // попробует снова, и когда шина оживёт, восстановление пройдёт
+        // обычным путём. Живая система без одного драйвера заведомо
+        // лучше мёртвой платы.
+        if (stall_reset != USB_RESET_OK) {
+            uart_puts("[WATCHDOG] Сброс шины не снял стопор (статус = ");
+            uart_puthex(stall_reset);
+            uart_puts("). Восстановление "); uart_puts(meta.name);
+            uart_puts(" ОТМЕНЕНО: снос VSpace сейчас прошёл бы через dsb sy и унёс всю плату. Драйвер оставлен как есть, повтор на следующем тике; последний рубеж — PM_WDOG.\n");
+            return;
+        }
     }
 
     if (!target_faulted && !prepare_driver_for_suspend(pid, timer_ep)) {
@@ -3400,7 +3852,15 @@ static void generic_recover_process(int pid, seL4_CPtr ep, seL4_CPtr med_ep, Psy
     // в лог предупреждение самого ядра "CNode Copy/Mint/Move/Mutate: Source
     // slot invalid or empty" — шум, который вдобавок маскировал бы
     // настоящую проблему с капами, случись она.
-    bool victim_may_hold_reply = (driver_state_read(meta.is_driver) != DRIVER_STATE_PARKED);
+    // issuse.txt №41 (2026-11-08): гейт стал ЯВНЫМ. Раньше здесь стояло
+    // "не припаркован" — приближение, верное в самом частом случае
+    // (PARKED => капы нет), но не в обратную сторону: драйвер может быть
+    // занят чем угодно, не держа никакой капы, и тогда Move честно
+    // проваливался, печатая предупреждение ядра. Теперь драйвер сам
+    // сообщает факт (common.h/DRIVER_STATE_WORD_REPLY_HELD), а признак
+    // ставится ДО SaveCaller — то есть ложноположительный возможен, а
+    // ложноотрицательный нет, и ни один спасаемый клиент не теряется.
+    bool victim_may_hold_reply = (driver_state_word(meta.is_driver, DRIVER_STATE_WORD_REPLY_HELD) != 0);
     if ((meta.is_driver == 3 || meta.is_driver == 6) && victim_may_hold_reply) {
         seL4_CPtr rescue_slot = alloc.alloc_slot();
         if (rescue_slot != 0) {
@@ -3993,6 +4453,10 @@ int main(int argc, char *argv[]) {
     constexpr bool RPI4_ENABLE_TIMER = true;
     constexpr bool RPI4_ENABLE_BLK   = true;
     constexpr bool RPI4_ENABLE_NET   = true;
+    // gpio_driver (GPIO + I2C1). Включён: блок GPIO на плате заведомо жив
+    // (через него уже мигает ACT LED), а I2C без подключённого устройства
+    // просто покажет пустой список адресов — ничего не ломая.
+    constexpr bool RPI4_ENABLE_GPIO  = true;
     // Wi-Fi (Фаза 4, Милстоун 4.1 — см. ROADMAP.md): выключено по умолчанию.
     // ВАЖНО: последний живой тест с циклом повтора CMD5 положил ВЕСЬ ядро
     // (seL4 "halting... Kernel entry via Unknown (0)" — это фатальный
@@ -4053,6 +4517,16 @@ int main(int argc, char *argv[]) {
     seL4_Word blk_dma_paddr = 0;
     seL4_CPtr blk_dma_frame2 = 0;
     seL4_Word blk_dma_paddr2 = 0;
+    // Регистры I2C1 (0xfe804000). Выделяется ЗДЕСЬ, а не рядом с
+    // остальным GPIO-хозяйством, и это не вкусовщина:
+    // alloc_device_frame() — bump-аллокатор строго по возрастанию
+    // физического адреса внутри одного untyped-региона, и вызов для
+    // адреса, который уже позади watermark'а, намеренно вешает загрузку
+    // (см. его комментарий). Порядок в этом регионе такой: MBOX
+    // 0xfe00b000 -> PM 0xfe100000 -> GPIO 0xfe200000 -> UART 0xfe215000
+    // -> WiFi SDIO 0xfe300000 -> EMMC 0xfe340000 -> I2C1 0xfe804000.
+    // Значит I2C1 — последний, и только после EMMC.
+    seL4_CPtr i2c1_frame = 0;
     if (RPI4_ENABLE_BLK) {
         emmc_frame = alloc_device_frame(info, alloc, PLAT_EMMC_PADDR, root_cnode);
 
@@ -4076,6 +4550,11 @@ int main(int argc, char *argv[]) {
         ram_retype(normal_untyped, seL4_ARM_SmallPageObject, 0, root_cnode, 0, 0, blk_dma_frame2, 1);
         seL4_ARM_Page_GetAddress_t blk_dma_addr_res2 = seL4_ARM_Page_GetAddress(blk_dma_frame2);
         blk_dma_paddr2 = (seL4_Word)blk_dma_addr_res2.paddr;
+    }
+    // Регистры I2C1 — последний фрейм в регионе 0xfe......, см.
+    // комментарий у объявления i2c1_frame выше.
+    if (RPI4_ENABLE_GPIO) {
+        i2c1_frame = alloc_device_frame(info, alloc, RPI4_I2C1_PADDR, root_cnode);
     }
     // Пятнадцатая попытка (USB, продолжение Фазы 14, см. ROADMAP.md) — PCIe
     // RC MISC-регистры (PLAT_PCIE_RC_MISC_PADDR = 0xfd504000) лежат в том
@@ -4363,6 +4842,7 @@ int main(int argc, char *argv[]) {
         pcie_rc_misc_write(PCIE_MISC_RC_CONFIG_RETRY_TIMEOUT_OFFSET, PCIE_MISC_RC_CONFIG_RETRY_TIMEOUT_GENEROUS);
         pcie_rc_misc_write(PCIE_MISC_UBUS_TIMEOUT_OFFSET, PCIE_MISC_UBUS_TIMEOUT_GENEROUS);
         uart_puts("[ROOT] PCIe: таймауты завершения транзакций (CRS/UBUS) запрограммированы на холодной загрузке — POR-дефолт BCM2711 оставлял CRS-таймаут нулевым.\n");
+        pcie_aspm_check_and_disable_both_ends();
     }
 
     // issuse.txt №74/в — root сам себя не проходит через spawn_process()
@@ -4556,6 +5036,21 @@ int main(int argc, char *argv[]) {
     // бейджей с ОДНОГО объекта, seL4 сам OR'ит непотреблённые сигналы, так
     // что usb_driver одним Recv видит и реальный XHCI IRQ, и heartbeat.
     seL4_CPtr badged_usb_heartbeat_ntfn = 0;
+
+    // EP драйвера GPIO/I2C. Та же пара, что у usb_driver: полноправная
+    // капа остаётся у root'а и раздаётся клиентам (шеллу), а драйверу
+    // уходит копия только на ЧТЕНИЕ — он на ней слушает и не может
+    // позвать сам себя.
+    seL4_CPtr gpio_cmd_ep = 0;
+    seL4_CPtr gpio_cmd_recv_ep = 0;
+    if (RPI4_ENABLE_GPIO) {
+        gpio_cmd_ep = alloc.alloc_slot();
+        gpio_cmd_recv_ep = alloc.alloc_slot();
+        ram_retype(normal_untyped, seL4_EndpointObject, 0, root_cnode, 0, 0, gpio_cmd_ep, 1);
+        seL4_CNode_Copy(root_cnode, gpio_cmd_recv_ep, seL4_WordBits,
+                        root_cnode, gpio_cmd_ep, seL4_WordBits, seL4_CanRead);
+    }
+
     if (RPI4_ENABLE_USB) {
         usb_cmd_ep = alloc.alloc_slot();
         usb_cmd_recv_ep = alloc.alloc_slot();
@@ -4608,16 +5103,41 @@ int main(int argc, char *argv[]) {
     // issuse.txt №74, часть "б" — общая страница состояния драйверов
     // (PARKED/BUSY). Создаётся ДО первого spawn_process(), потому что та
     // мапит её в каждый драйвер (см. g_driver_state_frame). Обычная
-    // RAM-страница из normal_untyped, но мапится НЕКЭШИРУЕМО с обеих
-    // сторон: её читает root с ядра 0, а пишут драйверы с других ядер, и
-    // разбираться с кэш-обслуживанием на каждый опрос незачем — данных
-    // одно слово на драйвер.
+    // RAM-страница из normal_untyped.
+    //
+    // КЭШИРУЕМО, и это ИСПРАВЛЕНИЕ от 2026-11-08 (issuse.txt №41).
+    // Раньше страница мапилась с (seL4_ARM_VMAttributes)0 — "некэшируемо",
+    // чтобы не возиться с обслуживанием кэша при чтении с другого ядра.
+    // Беда в том, что в этом ядре seL4 отсутствие PageCacheable даёт НЕ
+    // "Normal Non-cacheable", а именно DEVICE_nGnRnE (см. makeUserPagePTE,
+    // kernel/src/arch/arm/64/kernel/vspace.c) — строго упорядоченный
+    // доступ к устройству. Последствие поймано ДВАЖДЫ по JTAG с
+    // одинаковой подписью: зависшая транзакция к xHCI останавливала
+    // СЛЕДУЮЩИЙ доступ к этой странице (driver_state_step(),
+    // h/driver_state.h:91), а за ним — атомарный обмен на
+    // big_kernel_lock.tail у другого ядра, то есть большой замок ядра.
+    // Отказ одного драйвера превращался в смерть всей платы, на которой
+    // не работал уже и watchdog.
+    //
+    // Почему кэшируемо безопасно. При включённом SMP (у нас 4 ядра)
+    // кэшируемая пользовательская страница получает attridx = NORMAL и
+    // shareable = inner-shareable (тот же makeUserPagePTE) — это
+    // аппаратная согласованность кэшей между всеми ядрами ARMv8. Root
+    // читает слова с ядра 0, драйверы пишут со своих, видят друг друга
+    // без единой операции обслуживания кэша — ровно как любая обычная
+    // разделяемая память в SMP. Теряется только строгий порядок
+    // относительно устройств, который нам и мешал.
+    //
+    // ВАЖНО: атрибут обязан совпадать во ВСЕХ отображениях этой
+    // физической страницы (здесь у root и в spawn_process() у каждого
+    // драйвера). Разные атрибуты на одну страницу — потеря
+    // согласованности на уровне архитектуры, а не просто неоптимальность.
     {
         g_driver_state_frame = alloc.alloc_slot();
         if (g_driver_state_frame != 0 &&
             ram_retype(normal_untyped, seL4_ARM_SmallPageObject, 0, root_cnode, 0, 0, g_driver_state_frame, 1) == seL4_NoError &&
             seL4_ARM_Page_Map(g_driver_state_frame, root_vspace, PLAT_DRIVER_STATE_ROOT_VADDR,
-                              seL4_AllRights, (seL4_ARM_VMAttributes)0) == seL4_NoError) {
+                              seL4_AllRights, seL4_ARM_Default_VMAttributes) == seL4_NoError) {
             g_driver_state_page = (volatile seL4_Word *)PLAT_DRIVER_STATE_ROOT_VADDR;
             for (int i = 0; i < 4096 / (int)sizeof(seL4_Word); i++) g_driver_state_page[i] = DRIVER_STATE_BUSY;
         } else {
@@ -4913,6 +5433,39 @@ int main(int argc, char *argv[]) {
     }
     }
 
+    if (RPI4_ENABLE_GPIO) {
+    // gpio_driver (is_driver = 7) — GPIO общего назначения + шина I2C1 на
+    // 40-пиновой колодке. Как и usb_driver, собран в CPIO и запущен
+    // всегда, но в driver_ready[]/all_drivers_ready() НЕ входит: шелл не
+    // должен ждать периферию, без которой система полностью работоспособна.
+    //
+    // Что ему передаётся и почему именно так:
+    //   hw_frame        = i2c1_frame   -> мапится по PLAT_I2C1_VADDR
+    //                                     (см. выбор hw_vaddr в spawn_process);
+    //   gpio_frame_param= gpio_frame   -> тот же фрейм GPIO, что у blk_driver;
+    //   timer_ep                       -> чтобы спросить core clock через
+    //                                     SYS_GET_CLOCK_RATE (делитель I2C);
+    //   usb_cmd_recv_ep_param = gpio_cmd_recv_ep — слот cspace под "мой
+    //   приёмный EP" общий с usb_driver (см. ветку is_driver == 7 в
+    //   spawn_process, где он кладётся в BOOT_GPIO_EP).
+    // blk_ep = 0: с диском gpio_driver не работает.
+    if (spawn_process("gpio_driver", nullptr, 0, ep, med_ep, alloc, root_cnode, root_vspace, normal_untyped, shm_frames[0],
+                      7, console_ep, timer_ep, 0, console_ep, console_ep, console_ep, 0, 0, i2c1_frame,
+                      nullptr, // args_payload
+                      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // net_cmd_recv_ep .. vfs_mutex_ntfn_param (18 шт.)
+                      nullptr, // cwd_payload
+                      -1, // stdout_pipe_id
+                      gpio_cmd_recv_ep, // usb_cmd_recv_ep_param — наш приёмный EP, см. выше
+                      nullptr, 0, 0, // usb_dma_param, pcie_rc_frame_param, pcie_err_frame_param
+                      0, // usb_storage_ep_param
+                      0, // usb_heartbeat_ntfn_param
+                      0, // liveness_ntfn_param — надзора по таймауту у нас нет (см. common.h)
+                      0, // blk_liveness_tick_param
+                      gpio_frame) < 0) { // gpio_frame_param — блок GPIO
+        uart_puts("PANIC: GPIO Driver failed to load!\n"); while(1);
+    }
+    }
+
     // Wi-Fi (is_driver = 5, Фаза 4) БОЛЬШЕ НЕ спавнится здесь при загрузке —
     // только по требованию, через "wifi start" в шелле (см. case
     // SYS_START_WIFI ниже). Ресурсы (wifi_cmd_ep/wifi_sdio_frame) уже
@@ -4933,7 +5486,15 @@ int main(int argc, char *argv[]) {
                       nullptr, // cwd_payload
                       -1, // stdout_pipe_id
                       0, nullptr, 0, 0, // usb_cmd_recv_ep_param .. pcie_err_frame_param (shell не usb_driver)
-                      usb_cmd_ep) < 0) { // Milestone 9: shell получает VFS-доступ к /mnt/usb0
+                      usb_cmd_ep, // Milestone 9: shell получает VFS-доступ к /mnt/usb0
+                      // Шесть нулей — ровно параметры 47..52
+                      // (usb_heartbeat_ntfn_param, liveness_ntfn_param,
+                      // blk_liveness_tick_param, gpio_frame_param,
+                      // pm_wdog_frame_param, pcie_cfg_data_frame_param):
+                      // шеллу не нужен ни один из них, но параметры
+                      // позиционные, и пропустить их нельзя.
+                      0, 0, 0, 0, 0, 0,
+                      gpio_cmd_ep) < 0) { // капа на gpio_driver — команды gpio/i2c в шелле
         uart_puts("PANIC: Shell failed to load!\n"); while(1);
     }
 
@@ -4942,6 +5503,7 @@ int main(int argc, char *argv[]) {
     // --- ЕДИНЫЙ ЦИКЛ ЯДРА ---
     while (1) {
         seL4_Word sender_badge = 0;
+        root_step(ROOT_STEP_RECV); // issuse.txt №9 — "работы нет, стоим в Recv"
         // Ожидаем прерывание, сообщение IPC или fault
         seL4_MessageInfo_t recv_info = seL4_Recv(ep, &sender_badge);
 
@@ -5004,12 +5566,57 @@ int main(int argc, char *argv[]) {
             seL4_SetMR(0, 4); // SYS_GET_UPTIME
             seL4_Call(timer_ep, seL4_MessageInfo_new(0, 0, 0, 1));
             seL4_Word watchdog_now_ms = seL4_GetMR(0);
+            root_step(ROOT_STEP_WD_TICK); // issuse.txt №9 — где мы сейчас
+
+            // issuse.txt №55 — ПРИЗНАК ЖИВОСТИ ROOT'А для timer_driver.
+            // Одна запись в общую страницу, без syscall'а. Смысл: PM_WDOG
+            // кормится только из главного цикла timer_driver и поэтому
+            // слеп к зависанию ВЫШЕ него — плата молчала 44 минуты, а
+            // сторож исправно взводился. Теперь timer_driver видит, что
+            // root перестал обрабатывать тики, и перестаёт кормить сторож.
+            // Счётчик монотонный: timer_driver сравнивает со снимком, а не
+            // с временем, поэтому рассинхронизация часов ему не мешает.
+            if (g_driver_state_page != nullptr) {
+                g_driver_state_page[(seL4_Word)DRIVER_STATE_ROOT_SLOT * (DRIVER_STATE_SLOT_STRIDE / sizeof(seL4_Word))
+                                    + DRIVER_STATE_WORD_ROOT_ALIVE]++;
+            }
+
             if (sender_badge & DRIVER_LIVENESS_BLK_BADGE)  g_driver_last_seen_ms[3] = watchdog_now_ms;
             if (sender_badge & DRIVER_LIVENESS_NET_BADGE)  g_driver_last_seen_ms[4] = watchdog_now_ms;
             if (sender_badge & DRIVER_LIVENESS_WIFI_BADGE) g_driver_last_seen_ms[5] = watchdog_now_ms;
             if (sender_badge & DRIVER_LIVENESS_USB_BADGE) {
                 g_driver_last_seen_ms[6] = watchdog_now_ms;
-                g_usb_reset_attempts = 0; // драйвер жив — счётчик подряд идущих сбросов шины обнуляется
+                // issuse.txt №9 — не по первому писку (см. объявление
+                // счётчика): драйвер обязан прожить после сброса заметное
+                // время, иначе цикл "сброс -> писк -> стопор" вечен.
+                if (g_usb_last_reset_ms == 0 ||
+                    (watchdog_now_ms - g_usb_last_reset_ms) >= USB_RESET_SUCCESS_QUIET_MS) {
+                    g_usb_reset_attempts = 0;
+                }
+            }
+
+            // issuse.txt №59 — DVFS по реальному вводу-выводу. Смотрим
+            // ТОЛЬКО носители: blk_driver (3) и usb_driver (6). Чтение
+            // слова из общей страницы — обычная загрузка, без syscall'ов.
+            // Развёрнуто, а не range-for по {3, 6}: freestanding-сборка без
+            // libstdc++, <initializer_list> недоступен (ошибка компиляции).
+            static const int IO_WATCH_DRIVERS[2] = {3, 6}; // blk_driver, usb_driver
+            for (int k = 0; k < 2; k++) {
+                int d = IO_WATCH_DRIVERS[k];
+                seL4_Word c = driver_state_word(d, DRIVER_STATE_WORD_IO);
+                if (c != g_io_counter_seen[d]) { g_io_counter_seen[d] = c; g_io_last_ms = watchdog_now_ms; }
+            }
+            bool io_want_boost = (g_io_last_ms != 0) && ((watchdog_now_ms - g_io_last_ms) < IO_BOOST_HOLD_MS);
+            if (io_want_boost != g_io_boost_on) {
+                // Мейлбокс дёргаем ТОЛЬКО на переходе. Решение по-прежнему
+                // принимает губернатор (там же и гистерезис по шеллу) —
+                // просто передаём ему подсказку, а не ставим частоту сами,
+                // иначе получилось бы два хозяина у одного регистра.
+                g_io_boost_on = io_want_boost;
+                seL4_SetMR(0, 12); // SYS_CPUFREQ_GOVERNOR_TICK
+                seL4_SetMR(1, io_want_boost ? 100 : 0); // шелл-часть: при вводе-выводе не мешаем
+                seL4_SetMR(2, io_want_boost ? 1 : 0);   // MR2 — сам признак ввода-вывода
+                seL4_Call(timer_ep, seL4_MessageInfo_new(0, 0, 0, 3));
             }
 
             // Пошаговый мониторинг (по прямой просьбе пользователя
@@ -5030,8 +5637,11 @@ int main(int argc, char *argv[]) {
                 // возврате в простой — иначе к моменту следующей реальной
                 // операции он уже был бы просрочен.
                 seL4_Word step = driver_state_word(d, DRIVER_STATE_WORD_STEP);
+                // Простой объявляется разными кодами: у usb_driver это
+                // USB_STEP_IDLE, у gpio_driver — GPIO_STEP_IDLE (общее поле
+                // шага, разные перечисления, см. common.h).
                 if (prog != g_driver_last_progress[d] || g_driver_progress_seen_ms[d] == 0 ||
-                    step == USB_STEP_IDLE) {
+                    step == USB_STEP_IDLE || step == GPIO_STEP_IDLE) {
                     g_driver_last_progress[d] = prog;
                     g_driver_progress_seen_ms[d] = watchdog_now_ms;
                 }
@@ -5067,18 +5677,40 @@ int main(int argc, char *argv[]) {
                 seL4_Word wd_step = driver_state_word(wd_driver, DRIVER_STATE_WORD_STEP);
                 bool progress_stuck = false;
                 if (g_driver_state_page != nullptr && driver_reports_steps(wd_driver) &&
-                    wd_step != USB_STEP_IDLE &&
+                    wd_step != USB_STEP_IDLE && wd_step != GPIO_STEP_IDLE &&
                     g_driver_progress_seen_ms[wd_driver] != 0 &&
                     driver_state_read(wd_driver) != DRIVER_STATE_PARKED &&
                     watchdog_now_ms - g_driver_progress_seen_ms[wd_driver] >= USB_STEP_STUCK_TIMEOUT_MS) {
                     progress_stuck = true;
-                    uart_puts("[WATCHDOG] is_driver="); uart_putdec(wd_driver);
-                    uart_puts(": прогресс замер на шаге \""); uart_puts(usb_step_name(wd_step));
-                    uart_puts("\" уже "); uart_putdec(watchdog_now_ms - g_driver_progress_seen_ms[wd_driver]);
-                    uart_puts(" мс — это не долгая операция, это зависание.\n");
+                    // Печатаем ОДИН раз за эпизод. Проверка идёт на КАЖДОМ
+                    // тике watchdog'а (heartbeat, ~20 мс), поэтому раньше
+                    // одна и та же строка сыпалась примерно полсотни раз в
+                    // секунду и забивала консоль — в живом логе 2026-09-12
+                    // соседние строки отличались на 19 мс. О том, что
+                    // драйвер ожил, скажет отдельная строка ниже.
+                    if (!g_driver_stuck_reported[wd_driver]) {
+                        g_driver_stuck_reported[wd_driver] = true;
+                        g_driver_stuck_progress[wd_driver] = driver_state_word(wd_driver, DRIVER_STATE_WORD_PROGRESS);
+                        uart_puts("[WATCHDOG] is_driver="); uart_putdec(wd_driver);
+                        uart_puts(": прогресс замер на шаге \""); uart_puts(usb_step_name(wd_step));
+                        uart_puts("\" уже "); uart_putdec(watchdog_now_ms - g_driver_progress_seen_ms[wd_driver]);
+                        uart_puts(" мс — это не долгая операция, это зависание.\n");
+                    }
                 }
 
                 if (!progress_stuck) {
+                    if (g_driver_stuck_reported[wd_driver]) {
+                        g_driver_stuck_reported[wd_driver] = false;
+                        // Печатаем, только если счётчик прогресса РЕАЛЬНО
+                        // сдвинулся с момента объявления зависания. Если
+                        // не сдвинулся — значит "ожил" он лишь потому, что
+                        // мы сами перезапустили отсчёт после сброса шины;
+                        // сообщать не о чем, флаг снимаем молча.
+                        if (driver_state_word(wd_driver, DRIVER_STATE_WORD_PROGRESS) != g_driver_stuck_progress[wd_driver]) {
+                            uart_puts("[WATCHDOG] is_driver="); uart_putdec(wd_driver);
+                            uart_puts(": прогресс снова идёт.\n");
+                        }
+                    }
                     if (watchdog_now_ms - g_driver_last_seen_ms[wd_driver] < WATCHDOG_TIMEOUT_MS[wd_driver]) continue;
                     // Сигнала живости нет, НО счётчик прогресса шевелится —
                     // драйвер занят реальной длинной работой (перечисление
@@ -5116,6 +5748,67 @@ int main(int argc, char *argv[]) {
                         uart_puts("[WATCHDOG] usb_driver не ожил после "); uart_putdec(USB_RESET_MAX_CONSECUTIVE);
                         uart_puts(" подряд полных сбросов шины — прекращаю автоматические попытки. Ручные `usbreset`/`recover usb_driver` по-прежнему доступны; если и они не помогают, шина требует физической перезагрузки платы.\n");
                         g_usb_reset_attempts++; // сообщение печатается ровно один раз
+
+                        // issuse.txt №41 — РАЗБУДИТЬ ЗАБЛОКИРОВАННОГО КЛИЕНТА.
+                        // Живой отказ 2026-11-08: после этой точки плата
+                        // ОСТАВАЛАСЬ ЖИВОЙ (ядро здорово, три ядра в
+                        // idle_thread — проверено по JTAG), но консоль не
+                        // отвечала. Причина не в ядре: чтение с USB-тома
+                        // (hashtest) висело в seL4_Call к вставшему
+                        // usb_driver, а шелл ждал ребёнка. То есть шелл был
+                        // жив и просто занят — как процесс в D-state.
+                        //
+                        // Механизм спасения в проекте уже есть, но жил
+                        // ТОЛЬКО внутри generic_recover_process() (см. там
+                        // разбор issuse.txt №69 и почему Move, а не Copy).
+                        // А для usb_driver пересоздание процесса запрещено
+                        // (снос VSpace при застопоренной шине вешает плату),
+                        // поэтому до спасения дело не доходило НИКОГДА — мы
+                        // печатали "прекращаю попытки" и оставляли клиента
+                        // висеть навсегда.
+                        //
+                        // Драйвер при этом НЕ убиваем и НЕ трогаем: он
+                        // по-прежнему стоит на зависшей шине, и это не
+                        // лечится. Забираем только reply-капу клиента и
+                        // отвечаем ему ошибкой, чтобы шелл вернулся к
+                        // приглашению и у пользователя остался рабочий
+                        // доступ к SD, сети и ручному usbreset.
+                        int stuck_pid = -1;
+                        for (int i = 1; i < 256; i++) {
+                            if (pcbs[i].active && pcbs[i].is_driver == 6) { stuck_pid = i; break; }
+                        }
+                        // Гейт — ЯВНЫЙ признак "драйвер держит капу"
+                        // (common.h/DRIVER_STATE_WORD_REPLY_HELD), а не
+                        // "драйвер не припаркован". Разница найдена на
+                        // железе 2026-11-08: при клине драйвер и правда не
+                        // припаркован, но капы у него нет, если он встал НЕ
+                        // на VFS-команде — и ядро печатало "CNode Move:
+                        // Source slot invalid or empty" от имени ROOT,
+                        // ровно в тот момент, когда лог важнее всего.
+                        if (stuck_pid > 0 && pcbs[stuck_pid].cspace != 0 &&
+                            driver_state_word(6, DRIVER_STATE_WORD_REPLY_HELD) != 0) {
+                            seL4_CPtr rescue_slot = alloc.alloc_slot();
+                            if (rescue_slot != 0) {
+                                // Move, а не Copy: reply-капы в seL4
+                                // принципиально не копируются (deriveCap()
+                                // всегда отдаёт null для cap_reply_cap) —
+                                // hw-подтверждено 2026-08-24, см. тот же
+                                // приём в generic_recover_process().
+                                seL4_Error rescue_err = seL4_CNode_Move(root_cnode, rescue_slot, seL4_WordBits,
+                                                                        pcbs[stuck_pid].cspace, VFS_PENDING_REPLY_SLOT, 8);
+                                if (rescue_err == seL4_NoError) {
+                                    uart_puts("[WATCHDOG] Нашёл VFS-клиента, висящего на вставшем usb_driver — отвечаю ему ошибкой, чтобы шелл не остался занят навсегда.\n");
+                                    seL4_SetMR(0, (seL4_Word)-1); // тот же статус, что у обычных VFS-неудач
+                                    seL4_SetMR(1, 0);
+                                    seL4_Send(rescue_slot, seL4_MessageInfo_new(0, 0, 0, 2));
+                                    seL4_CNode_Delete(root_cnode, rescue_slot, seL4_WordBits);
+                                }
+                                // seL4_FailedLookup здесь — НОРМА и самый
+                                // частый случай: драйвер встал не внутри
+                                // VFS-команды, спасать нечего.
+                                alloc.free(rescue_slot);
+                            }
+                        }
                     }
                     continue;
                 }
@@ -5133,6 +5826,28 @@ int main(int argc, char *argv[]) {
                 }
                 uart_puts(" — auto-recovering.\n");
 
+                // issuse.txt №9 — предел подряд идущих восстановлений.
+                // Для usb_driver свой, более специфичный предел уже
+                // проверен выше (он считает сбросы шины); здесь — общий,
+                // для всех остальных.
+                if (wd_driver != 6) {
+                    if (g_driver_recover_at_ms[wd_driver] != 0 &&
+                        (watchdog_now_ms - g_driver_recover_at_ms[wd_driver]) >= DRIVER_RECOVER_QUIET_MS) {
+                        g_driver_recover_attempts[wd_driver] = 0; // жил достаточно долго — отсчёт заново
+                    }
+                    g_driver_recover_at_ms[wd_driver] = watchdog_now_ms;
+                    g_driver_recover_attempts[wd_driver]++;
+                    if (g_driver_recover_attempts[wd_driver] > DRIVER_RECOVER_MAX_CONSECUTIVE) {
+                        if (g_driver_recover_attempts[wd_driver] == DRIVER_RECOVER_MAX_CONSECUTIVE + 1) {
+                            uart_puts("[WATCHDOG] ");
+                            uart_puts(pcbs[wd_target_pid].name);
+                            uart_puts(" не ожил после "); uart_putdec(DRIVER_RECOVER_MAX_CONSECUTIVE);
+                            uart_puts(" подряд восстановлений — прекращаю автоматические попытки. Ручной `recover <имя>` доступен; сообщение печатается один раз.\n");
+                        }
+                        continue;
+                    }
+                }
+
                 // usb_driver — особый случай (по прямому решению
                 // пользователя 2026-09-05). Обычный kill+respawn ему не
                 // помогает: он зависает не сам по себе, а вместе с PCIe-
@@ -5146,7 +5861,7 @@ int main(int argc, char *argv[]) {
                 // Пересоздание процесса остаётся запасным вариантом — на
                 // случай, если шину подняли, а сам драйвер так и не ожил.
                 if (wd_driver == 6 && RPI4_ENABLE_USB) {
-                    g_usb_reset_attempts++;
+                    // Счётчик ведёт сама root_usb_full_reset() — см. её начало.
                     seL4_Word wd_reset_status = root_usb_full_reset(timer_ep, usb_cmd_ep);
                     g_driver_progress_seen_ms[6] = watchdog_now_ms; // отсчёт заново, иначе следующий тик сработает мгновенно
                     if (wd_reset_status == USB_RESET_OK) {
@@ -5277,7 +5992,10 @@ int main(int argc, char *argv[]) {
             continue; // КРИТИЧНО: Возвращаемся в начало цикла, НЕ делая Reply!
         }
 
-        seL4_Word syscall_num = seL4_GetMR(0); 
+        seL4_Word syscall_num = seL4_GetMR(0);
+        // issuse.txt №9 — метка несёт и фазу, и номер syscall'а: если root
+        // встанет внутри обработчика, по ней будет видно, какого именно.
+        root_step(ROOT_STEP_SYSCALL | (syscall_num << ROOT_STEP_SYSCALL_SHIFT)); 
         seL4_Word arg1 = seL4_GetMR(1);        
 
         switch (syscall_num) {
@@ -6216,9 +6934,14 @@ int main(int argc, char *argv[]) {
                     seL4_Word now_ms = seL4_GetMR(0);
                     constexpr seL4_Word CPUFREQ_IDLE_THRESHOLD_MS = 8000;
                     bool idle = (now_ms - g_last_shell_activity_ms) >= CPUFREQ_IDLE_THRESHOLD_MS;
+                    root_step(ROOT_STEP_BAL_GOVERNOR); // issuse.txt №9
                     seL4_SetMR(0, 12); // SYS_CPUFREQ_GOVERNOR_TICK, см. timer_driver.cpp
                     seL4_SetMR(1, idle ? 0 : 100); // переиспользуем готовый 10/30% гистерезис как чистый bool
-                    seL4_Call(timer_ep, seL4_MessageInfo_new(0, 0, 0, 2));
+                    // issuse.txt №59 — без этого редкий (раз в 5 с, по
+                    // периоду балансировщика) тик уводил частоту вниз
+                    // посреди копирования, несмотря на тик сторожа выше.
+                    seL4_SetMR(2, g_io_boost_on ? 1 : 0);
+                    seL4_Call(timer_ep, seL4_MessageInfo_new(0, 0, 0, 3));
                 }
 
                 int resident_count[4] = {0, 0, 0, 0};
@@ -6291,6 +7014,7 @@ int main(int argc, char *argv[]) {
 
                     // Занятый драйвер не переносим — перенесётся следующим
                     // проходом, когда встанет в свой seL4_Recv.
+                    root_step(ROOT_STEP_BAL_MIGRATE | ((seL4_Word)i << ROOT_STEP_SYSCALL_SHIFT)); // issuse.txt №9
                     if (!migrate_process_to_core(i, dest, timer_ep)) continue;
 
                     int contrib_pct = (int)(100 * snap.proc_util[i] / snap.total[source]);

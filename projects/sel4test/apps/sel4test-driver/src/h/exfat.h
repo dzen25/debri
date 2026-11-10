@@ -114,6 +114,17 @@ enum ExfatIoTag {
     EXFAT_IO_TAG_MAX
 };
 extern uint32_t g_exfat_io_tag;
+// issuse.txt №61 — каталог вырос. Драйвер печатает это ПОСЛЕ завершения
+// операции и сам снимает признак: exfat.cpp в консоль не пишет, у него нет
+// console_ep. Рост редок, поэтому строка не под LOG_*.
+extern bool     g_exfat_log_dir_grow;
+extern uint32_t g_exfat_log_dir_grow_clusters; // сколько кластеров стало у каталога
+extern bool     g_exfat_log_dir_grow_chain;    // true = каталог переведён на FAT-цепочку
+// Запись на носитель не дошла (отложенная длина файла либо хвостовой
+// сектор): часть записанных данных осталась недоступной, а занятые ими
+// кластеры НЕ освобождены — целостность ФС важнее. Драйвер обязан это
+// напечатать: молчаливая потеря данных недопустима.
+extern bool     g_exfat_log_write_lost;
 extern uint32_t g_exfat_copy_extent_calls;
 extern uint32_t g_exfat_append_slow_calls;
 extern uint32_t g_exfat_append_calls;

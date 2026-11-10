@@ -159,13 +159,26 @@ void __assert_fail(const char *expr, const char *file, int line, const char *fun
 
 static int my_strlen(const char* s) { int len = 0; while (s[len]) len++; return len; }
 
+// Сколько байт строки влезает в ОДИН IPC к консоли. msg[0] занят номером
+// syscall'а, дальше по одному байту на слово, всего слов
+// seL4_MsgMaxLength (=120) — значит потолок 119 байт. Раньше тут стояло
+// 100 "с запасом", и из-за этого строка длиннее 100 байт уезжала двумя
+// сообщениями, между которыми в консоль успевал влезть другой драйвер.
+// ВАЖНО: атомарность гарантирована ТОЛЬКО для строк <= этого значения.
+// Строка длиннее по-прежнему поедет кусками — это предел транспорта, а
+// не недосмотр: сам uart_driver печатает байты сразу в железо и никакой
+// сборки строк не делает (буферизовать нельзя — приглашение шелла
+// "sandbox[6] /root> " идёт без перевода строки и должно появляться
+// немедленно). Поэтому подписи у sys_puthex_line держим короткими.
+constexpr int USB_PUTS_MAX_CHUNK = seL4_MsgMaxLength - 1;
+
 static void sys_puts(seL4_CPtr console_ep, const char *str) {
     seL4_IPCBuffer *ipc = get_local_ipc();
     int total_len = my_strlen(str);
     int offset = 0;
     while (offset < total_len) {
         int chunk = total_len - offset;
-        if (chunk > 100) chunk = 100;
+        if (chunk > USB_PUTS_MAX_CHUNK) chunk = USB_PUTS_MAX_CHUNK;
         ipc->msg[0] = 8; // SYS_PUTS
         for (int i = 0; i < chunk; i++) ipc->msg[i + 1] = str[offset + i];
         seL4_Call(console_ep, seL4_MessageInfo_new(0, 0, 0, chunk + 1));
@@ -173,14 +186,28 @@ static void sys_puts(seL4_CPtr console_ep, const char *str) {
     }
 }
 
+// Строка с числом собирается ЦЕЛИКОМ и уходит одним сообщением. Раньше
+// это были три отдельных вызова (подпись, число, перевод строки), а между
+// ними в консоль успевал влезть другой драйвер — в логе получалось две
+// строки, вложенные друг в друга ("[USB] VL805: версия прошивки = [MBOX]
+// неиспользуемые энергодомены ... 0x000138c0").
+static void sys_puthex_line(seL4_CPtr console_ep, const char* label, uint64_t val, int digits) {
+    // Буфер с запасом на САМУЮ длинную подпись в файле (336 байт под
+    // LOG_USB) плюс "0x", 16 цифр, перевод строки и терминатор. Раньше
+    // было 160 с обрезкой на 136 байтах — три подписи молча теряли хвост,
+    // причём обрез мог разрубить UTF-8 посередине и выдать битый символ.
+    char line[384];
+    int n = 0;
+    while (label[n] && n < (int)sizeof(line) - 24) { line[n] = label[n]; n++; }
+    line[n++] = '0'; line[n++] = 'x';
+    for (int i = digits - 1; i >= 0; i--) line[n++] = "0123456789abcdef"[(val >> (i * 4)) & 0xF];
+    line[n++] = '\n';
+    line[n] = 0;
+    sys_puts(console_ep, line);
+}
+
 static void sys_puthex32(seL4_CPtr console_ep, const char* label, uint32_t val) {
-    sys_puts(console_ep, label);
-    char buf[11];
-    buf[0] = '0'; buf[1] = 'x';
-    for (int i = 0; i < 8; i++) buf[2 + i] = "0123456789abcdef"[(val >> ((7 - i) * 4)) & 0xF];
-    buf[10] = 0;
-    sys_puts(console_ep, buf);
-    sys_puts(console_ep, "\n");
+    sys_puthex_line(console_ep, label, val, 8);
 }
 
 static void sys_puthex16(seL4_CPtr console_ep, const char* label, uint16_t val) {
@@ -188,13 +215,7 @@ static void sys_puthex16(seL4_CPtr console_ep, const char* label, uint16_t val) 
 }
 
 static void sys_puthex64(seL4_CPtr console_ep, const char* label, uint64_t val) {
-    sys_puts(console_ep, label);
-    char buf[19];
-    buf[0] = '0'; buf[1] = 'x';
-    for (int i = 0; i < 16; i++) buf[2 + i] = "0123456789abcdef"[(val >> ((15 - i) * 4)) & 0xF];
-    buf[18] = 0;
-    sys_puts(console_ep, buf);
-    sys_puts(console_ep, "\n");
+    sys_puthex_line(console_ep, label, val, 16);
 }
 
 // issuse.txt №74/в — 37-я hw-попытка: НАЙДЕНА ДВУСМЫСЛЕННОСТЬ в
@@ -530,7 +551,8 @@ struct UsbDeviceSlot {
     uint8_t kbd_dci = 0;
     uint64_t kbd_pending_trb = 0;
     uint8_t kbd_old[8] = {0};     // прошлый отчёт — новые нажатия это разность с ним
-    uint8_t kbd_locks = 0;        // CapsLock / NumLock
+    uint8_t kbd_locks = 0;        // CapsLock / NumLock / ScrollLock, биты KBD_LOCK_*
+    bool kbd_leds_dirty = false;  // состояние замков изменилось — отправить SET_REPORT
     uint8_t kbd_repeat_key = 0;   // зажатая клавиша для автоповтора
     uint8_t kbd_repeat_mods = 0;
     uint64_t kbd_repeat_at = 0;   // CNTVCT следующего повтора
@@ -1061,7 +1083,14 @@ static bool wait_command_completion(seL4_CPtr console_ep, uint64_t cmd_trb_paddr
 // не меняется ни на бит. Кэш обнуляется в начале каждой UAS-команды,
 // поэтому адрес TRB (слоты кольца переиспользуются по кругу) не может
 // совпасть с записью от прошлой команды.
-constexpr int UAS_EVT_CACHE_SIZE = 8;
+// Размер: 8 не хватало. Одновременных «слушателей» (см.
+// is_async_listener_trb) бывает до USB_MAX_DEVICES = 8 — по одному на
+// устройство, хаб ИЛИ клавиатура, — плюс два TRB асинхронного
+// control-запроса (Data и Status), итого 10. Кэш на 8 записей при
+// переполнении затирает самую старую по кругу, а затёртое событие = та
+// передача «никогда не завершилась» -> таймаут -> лечение эндпоинта на
+// ровном месте. Берём 16: с запасом, и память это 16*(8+1+4) байт.
+constexpr int UAS_EVT_CACHE_SIZE = 16;
 static uint64_t g_uas_evt_addr[UAS_EVT_CACHE_SIZE] = {0};
 static uint8_t  g_uas_evt_cc[UAS_EVT_CACHE_SIZE] = {0};
 static uint32_t g_uas_evt_res[UAS_EVT_CACHE_SIZE] = {0};
@@ -1096,6 +1125,18 @@ static void uas_evt_cache_put(uint64_t addr, uint8_t cc, uint32_t res) {
     g_uas_evt_res[g_uas_evt_put_idx] = res;
     g_uas_evt_put_idx = (g_uas_evt_put_idx + 1) % UAS_EVT_CACHE_SIZE;
 }
+// Выбросить запись кэша по адресу TRB, который мы СЕЙЧАС переиспользуем.
+// Слоты кольца ходят по кругу, и событие давно брошенной передачи (её
+// ожидающий сдался по таймауту) может лежать в кэше с тем же адресом. Без
+// этой чистки новая передача по тому же слоту тут же "завершилась" бы
+// чужим событием — программа пошла бы дальше, пока контроллер ещё владеет
+// её TRB, и мы бы переписали их у него под руками.
+static bool uas_evt_cache_take(uint64_t addr, uint8_t &cc, uint32_t &res);
+static void uas_evt_cache_drop(uint64_t addr) {
+    uint8_t cc = 0; uint32_t res = 0;
+    if (addr != 0) uas_evt_cache_take(addr, cc, res);
+}
+
 static bool uas_evt_cache_take(uint64_t addr, uint8_t &cc, uint32_t &res) {
     for (int i = 0; i < UAS_EVT_CACHE_SIZE; i++) {
         if (g_uas_evt_addr[i] == addr) {
@@ -1244,8 +1285,25 @@ static bool try_check_transfer_complete(uint64_t trb_dev_addr, uint8_t &completi
 // функция всё равно не возвращается в диспетчер между тиками — отсюда и
 // необходимость поднять асинхронность на уровень ВСЕЙ последовательности
 // (см. HubConnAsync), а не только одного control-transfer'а.
+// Объявление нужно здесь: неудавшийся асинхронный запрос обязан убрать
+// свои TRB с эндпоинта (см. async_ctrl_tick). Определение — ниже по файлу,
+// значение по умолчанию у stream_id задано там же, в основном объявлении.
+static void recover_bulk_endpoint(seL4_CPtr console_ep, uint8_t slot_id, uint8_t dci, TrbRing &ring, uint32_t stream_id = 0);
+
+// Отложенная заявка на восстановление EP0 после провалившегося
+// асинхронного control-запроса. Заполняется в async_ctrl_tick() (внутри
+// дренажа событий, где блокироваться нельзя), исполняется в
+// usb_int_recover_tick() в конце heartbeat-тика. Заявка одна: запрос в
+// полёте тоже один (g_hub_conn_actrl), и пока EP0 не вылечен, новых мы
+// не начинаем (см. HubConnSt::RETRY_WAIT).
+static uint8_t  g_ep0_recover_slot = 0;
+static TrbRing *g_ep0_recover_ring = nullptr;
+static inline bool ep0_recover_pending() { return g_ep0_recover_slot != 0 && g_ep0_recover_ring != nullptr; }
+
 struct AsyncCtrl {
     enum St : uint8_t { IDLE, WAITING, DONE, FAILED } state = IDLE;
+    uint8_t slot_id = 0;          // чей EP0 — нужен, чтобы убрать TRB при отказе
+    TrbRing *ring = nullptr;
     uint64_t data_trb_addr = 0;   // 0, если у запроса нет Data Stage
     uint64_t status_trb_addr = 0;
     uint64_t deadline = 0;        // cntvct-тики
@@ -1287,9 +1345,13 @@ static void async_ctrl_in_start(AsyncCtrl &x, TrbRing &ep0_ring, uint8_t slot_id
                       trb_type(TRB_TYPE_STATUS_STAGE) | TRB_IOC);
     // Объявить TRB слушателями ДО доорбелла: событие может лечь в кольцо
     // сразу, и первый же чужой дренаж должен его сохранить.
+    uas_evt_cache_drop(x.data_trb_addr);
+    uas_evt_cache_drop(x.status_trb_addr);
     g_async_ctrl_data_trb = x.data_trb_addr;
     g_async_ctrl_status_trb = x.status_trb_addr;
     x.status_done = false;
+    x.slot_id = slot_id;
+    x.ring = &ep0_ring;
     ring_endpoint_doorbell(slot_id, 1);
     x.wlength = wLength;
     x.data_done = false;
@@ -1306,9 +1368,12 @@ static void async_ctrl_no_data_start(AsyncCtrl &x, TrbRing &ep0_ring, uint8_t sl
     x.data_trb_addr = 0;
     x.status_trb_addr = ring_enqueue_trb(ep0_ring, 0, 0,
                       trb_type(TRB_TYPE_STATUS_STAGE) | (1u << 16) /*DIR=IN — обязателен без Data Stage*/ | TRB_IOC);
+    uas_evt_cache_drop(x.status_trb_addr);
     g_async_ctrl_data_trb = 0;
     g_async_ctrl_status_trb = x.status_trb_addr; // см. async_ctrl_in_start
     x.status_done = false;
+    x.slot_id = slot_id;
+    x.ring = &ep0_ring;
     ring_endpoint_doorbell(slot_id, 1);
     x.data_done = true; // нет Data Stage — нечего ждать
     x.deadline = read_cntvct() + 500ull * g_cntfrq / 1000;
@@ -1380,6 +1445,26 @@ static bool async_ctrl_tick(AsyncCtrl &x) {
     // после таймаута должно выбрасываться, а не копиться в кэше.
     g_async_ctrl_data_trb = 0;
     g_async_ctrl_status_trb = 0;
+    // Отказ (таймаут или плохой код завершения) означает, что TRB этого
+    // запроса остались на эндпоинте незавершёнными: контроллер всё ещё
+    // может их исполнять, а следующий запрос кладёт свои TRB прямо за
+    // ними и переиспользует те же слоты кольца. Убираем их так же, как
+    // это делает отмена URB в Linux: Stop Endpoint (если надо), Reset
+    // Endpoint, Set TR Dequeue на текущую позицию кольца.
+    //
+    // НО НЕ ЗДЕСЬ. recover_bulk_endpoint() синхронный: до трёх ожиданий
+    // команды по 500 мс, то есть до полутора секунд. Эта функция зовётся
+    // из hub_conn_async_tick(), у которого в шапке написано "НЕ
+    // блокируется никогда", а тот — из usb_service_event_ring(), то есть
+    // и из обработчика прерывания. Вдобавок wait_command_completion()
+    // сам дренирует кольцо событий — получался повторный вход в дренаж
+    // прямо перед основным циклом. Поэтому только ЗАПИСЫВАЕМ заявку, а
+    // выполняет её usb_int_recover_tick() в конце heartbeat-тика, вне
+    // дренажа и вне прерывания (задержка максимум один тик, ~20 мс).
+    if (result == AsyncCtrl::FAILED && x.ring != nullptr && x.slot_id != 0) {
+        g_ep0_recover_slot = x.slot_id;
+        g_ep0_recover_ring = x.ring;
+    }
     x.state = result;
     return true;
 }
@@ -1617,7 +1702,7 @@ static bool step3_setup_rings(seL4_CPtr console_ep, uint32_t hcsparams2) {
     uint32_t max_scratch = ((hcsparams2 >> 27) & 0x1F) | (((hcsparams2 >> 21) & 0x1F) << 5);
     if (max_scratch > 0) {
         if ((int)max_scratch > g_scratchpad_supplied) {
-            sys_puthex32(console_ep, "[USB] ОШИБКА: контроллеру нужно scratchpad-страниц больше бюджета фазы: ", max_scratch);
+            sys_puthex32(console_ep, "[USB] ОШИБКА: scratchpad-страниц нужно больше бюджета: ", max_scratch);
             if (LOG_USB) sys_puts(console_ep, "[USB]   см. USB_MAX_SCRATCHPAD_PAGES в platform.h — отказ, а не динамический аллокатор.\n");
             return false;
         }
@@ -1995,7 +2080,19 @@ static bool step7_address_device(seL4_CPtr console_ep, int idx, uint8_t slot_id,
 // файлу (recover_bulk_endpoint). Нужно здесь, потому что control-путь
 // EP0 обязан лечиться ровно тем же способом, что и bulk (см. обёртки
 // ep0_control_* ниже).
-static void recover_bulk_endpoint(seL4_CPtr console_ep, uint8_t slot_id, uint8_t dci, TrbRing &ring, uint32_t stream_id = 0);
+// (объявлено выше, у AsyncCtrl — там же задано значение по умолчанию.)
+
+// Объявить свой шаг для watchdog'а и ВЕРНУТЬ шаг вызывающего на выходе,
+// каким бы из return'ов мы ни вышли. Нужно вложенным помощникам: без
+// этого вызывающий, объявивший, скажем, "чтение дескриптора", после
+// возврата оставался бы помечен шагом помощника ("ожидание ответа на
+// control-запрос"), и при зависании дальше watchdog назвал бы в логе не
+// ту операцию.
+struct StepScope {
+    seL4_Word saved;
+    StepScope() : saved(driver_state_step_get()) {}
+    ~StepScope() { driver_state_step(saved); }
+};
 
 // Milestone 2 (закрытие Фазы 14, см. ROADMAP.md/план) — IN control-transfer
 // на EP0: Setup+Data+Status TRB, ОДИН звонок в doorbell (xHC сам проходит
@@ -2007,6 +2104,7 @@ static void recover_bulk_endpoint(seL4_CPtr console_ep, uint8_t slot_id, uint8_t
 static bool ep0_control_in_once(seL4_CPtr console_ep, TrbRing &ep0_ring, uint8_t slot_id, uint8_t bmRequestType, uint8_t bRequest,
                             uint16_t wValue, uint16_t wIndex, uint16_t wLength,
                             uint64_t buffer_paddr, uint32_t &actual_length) {
+    StepScope step_guard; // вернуть шаг вызывающего на любом из return'ов
     // USB Setup-пакет (8 байт, LE) упакован напрямую в Parameter TRB — IDT
     // (Immediate Data, см. control ниже) говорит контроллеру, что Parameter
     // это САМИ данные, а не указатель на них.
@@ -2018,7 +2116,11 @@ static bool ep0_control_in_once(seL4_CPtr console_ep, TrbRing &ep0_ring, uint8_t
                       trb_type(TRB_TYPE_DATA_STAGE) | (1u << 16) /*DIR=IN*/ | (1u << 2) /*ISP*/ | TRB_IOC);
     uint64_t status_trb_addr = ring_enqueue_trb(ep0_ring, 0, 0,
                       trb_type(TRB_TYPE_STATUS_STAGE) /*DIR=OUT(0) — противоположно Data Stage*/ | TRB_IOC);
+    uas_evt_cache_drop(data_trb_addr);   // см. uas_evt_cache_drop: слоты кольца идут по кругу
+    uas_evt_cache_drop(status_trb_addr);
+    driver_state_step(USB_STEP_EP0_DOORBELL); // пошаговый watchdog: сама запись в регистр
     ring_endpoint_doorbell(slot_id, 1 /* DCI=1 — EP0, единственный управляющий эндпоинт */);
+    driver_state_step(USB_STEP_EP0_WAIT);     // ...и отдельно ожидание события
 
     uint8_t cc = 0;
     uint32_t residual = 0;
@@ -2054,13 +2156,17 @@ static bool ep0_control_in_once(seL4_CPtr console_ep, TrbRing &ep0_ring, uint8_t
 // противоположно IN Data Stage).
 static bool ep0_control_no_data_once(seL4_CPtr console_ep, TrbRing &ep0_ring, uint8_t slot_id, uint8_t bmRequestType, uint8_t bRequest,
                                  uint16_t wValue, uint16_t wIndex) {
+    StepScope step_guard; // вернуть шаг вызывающего на любом из return'ов
     uint64_t setup = (uint64_t)bmRequestType | ((uint64_t)bRequest << 8) | ((uint64_t)wValue << 16)
                     | ((uint64_t)wIndex << 32); // wLength=0
     ring_enqueue_trb(ep0_ring, setup, 8u,
                       trb_type(TRB_TYPE_SETUP_STAGE) | (1u << 6) /*IDT*/ | (0u << 16) /*TRT=No Data Stage*/);
     uint64_t status_trb_addr = ring_enqueue_trb(ep0_ring, 0, 0,
                       trb_type(TRB_TYPE_STATUS_STAGE) | (1u << 16) /*DIR=IN — обязателен без Data Stage*/ | TRB_IOC);
+    uas_evt_cache_drop(status_trb_addr); // см. uas_evt_cache_drop
+    driver_state_step(USB_STEP_EP0_DOORBELL); // пошаговый watchdog: сама запись в регистр
     ring_endpoint_doorbell(slot_id, 1 /* DCI=1 — EP0 */);
+    driver_state_step(USB_STEP_EP0_WAIT);     // ...и отдельно ожидание события
 
     uint8_t cc = 0;
     uint32_t residual = 0;
@@ -2069,7 +2175,7 @@ static bool ep0_control_no_data_once(seL4_CPtr console_ep, TrbRing &ep0_ring, ui
         return false;
     }
     if (cc != 1) {
-        sys_puthex32(console_ep, "[USB] ОШИБКА: Status Stage control-transfer'а (без данных) завершился с кодом ", cc);
+        sys_puthex32(console_ep, "[USB] ОШИБКА: Status Stage (без данных) завершился с кодом ", cc);
         return false;
     }
     return true;
@@ -2110,6 +2216,25 @@ static uint32_t g_usb_reenum_seq = 0;
 // как только устройство успешно перечислилось.
 constexpr int USB_REENUM_MAX_ATTEMPTS = 3;
 
+// issuse.txt №3 — ЧЕСТНЫЙ ПРИЗНАК "УСТРОЙСТВО ДЕЙСТВИТЕЛЬНО МЕРТВО".
+// Механизм автопереподключения выключен с 2026-09-06 не потому, что он
+// плохо написан, а потому, что запускался по НЕВЕРНОМУ признаку:
+// "control-запрос не прошёл дважды подряд". На этом железе это не значит
+// "устройство мертво" — хаб на загрузке штатно молчит секунды, драйвер
+// получает таймауты и сам доводит перечисление до конца. Механизм же на
+// тех же таймаутах сносил УЖЕ РАБОТАВШУЮ конфигурацию, снос давал новые
+// ошибки, те ставили новую заявку, и всё уходило по кругу.
+// Теперь признак состоит из ДВУХ условий, и каждое закрывает свою часть
+// того отказа:
+//   1. неудачи идут НЕПРЕРЫВНО дольше USB_REENUM_DEAD_MS. Любой успешный
+//      обмен обнуляет отсчёт, поэтому "помолчал и ожил" больше не
+//      считается смертью;
+//   2. устройство УЖЕ полностью поднялось раньше. Именно этого условия и
+//      не хватало: молчание ДО конца перечисления — штатная часть
+//      загрузки, а сносить можно только то, что реально работало.
+constexpr uint32_t USB_REENUM_DEAD_MS = 8000;
+static uint64_t g_usb_fail_since[USB_MAX_DEVICES] = {}; // 0 = прямо сейчас неудач нет
+
 // Устройство ответило — значит чинить его не надо, даже если заявка была
 // поставлена секунду назад.
 //
@@ -2122,6 +2247,9 @@ constexpr int USB_REENUM_MAX_ATTEMPTS = 3;
 static void usb_clear_reenumeration_request(uint8_t slot_id) {
     if (slot_id == 0) return;
     for (int i = 0; i < USB_MAX_DEVICES; i++) {
+        if (g_usb_devices[i].in_use && g_usb_devices[i].slot_id == slot_id) {
+            g_usb_fail_since[i] = 0; // issuse.txt №3 — успех обнуляет отсчёт непрерывных неудач
+        }
         if (g_usb_reenum_request[i] && g_usb_reenum_slot_id[i] == slot_id) {
             g_usb_reenum_request[i] = false;
         }
@@ -2135,6 +2263,27 @@ static void usb_request_reenumeration(seL4_CPtr console_ep, uint8_t slot_id, con
     for (int i = 0; i < USB_MAX_DEVICES; i++) {
         if (!g_usb_devices[i].in_use || g_usb_devices[i].slot_id != slot_id) continue;
         if (g_usb_reenum_request[i]) return; // уже запрошено, не дублируем
+
+        // issuse.txt №3, условие 2: сносить можно только то, что РАНЬШЕ
+        // работало. Устройство, ещё не доведённое до конца перечисления,
+        // молчит штатно — ровно на этом механизм и убивал загрузку.
+        const UsbDeviceSlot &d = g_usb_devices[i];
+        // Признак "поднялся" берём по ФАКТУ, а не по классу: том
+        // смонтирован, у хаба прочитан дескриптор (число портов не ноль),
+        // клавиатура настроена. Класс сам по себе означал бы лишь "мы
+        // поняли, что это за устройство", а нам нужно "оно работало".
+        bool was_up = d.found.found
+                      && (d.storage_mounted
+                          || d.hub_num_ports != 0
+                          || (d.kbd && d.kbd_dci != 0));
+        if (!was_up) return;
+
+        // issuse.txt №3, условие 1: неудачи обязаны идти НЕПРЕРЫВНО.
+        // Первая неудача только запускает отсчёт — заявки ещё нет.
+        uint64_t now = read_cntvct();
+        if (g_usb_fail_since[i] == 0) { g_usb_fail_since[i] = now; return; }
+        if (now - g_usb_fail_since[i] < (uint64_t)USB_REENUM_DEAD_MS * g_cntfrq / 1000) return;
+
         g_usb_reenum_request[i] = true;
         g_usb_reenum_slot_id[i] = slot_id;
         g_usb_reenum_seq++;
@@ -2343,6 +2492,42 @@ constexpr uint8_t USB_DESC_TYPE_SS_EP_COMPANION = 0x30; // только для S
 constexpr uint8_t USB_DESC_TYPE_HUB             = 0x29; // class-специфичный HS/FS хаб, см. step_hub_enumerate()
 constexpr uint8_t USB_DESC_TYPE_SS_HUB          = 0x2A; // Milestone B5 (доп.) — SuperSpeed хаб (USB 3.x spec Table 10-13) требует ДРУГОЙ тип дескриптора — 0x29 STALL'ит на SS-хабе (найдено на живом железе, внешний 4-портовый донгл)
 
+// issuse.txt №57 — КЛАМП bulk MaxPacketSize ПО СКОРОСТИ ЛИНКА.
+// НАЙДЕНО НА ЖЕЛЕЗЕ 2026-11-08: после горячего возврата хаба
+// SuperSpeed-накопитель перечислился как High Speed (PSIV = 3, EP0 MPS =
+// 0x40), но набор дескрипторов отдал SUPERSPEED'овый — bulk
+// wMaxPacketSize = 1024 и SS Endpoint Companion (тип 0x30), которых при
+// High Speed быть не должно. Набор противоречит сам себе; плата встала
+// сразу после Configure Endpoint. Валидации MPS против скорости линка в
+// коде не было НИГДЕ — размер брался из дескриптора как есть, а xHCI для
+// HS bulk допускает максимум 512, для FS — 64 (USB 2.0 spec 5.8.3).
+// Кладём 1024 в контекст эндпоинта при HS-линке — и получаем ровно то
+// мёртвое молчание, что наблюдали.
+// Заодно маскируем биты [12:11]: у bulk размер лежит в [10:0], а [12:11]
+// — число доп. транзакций за микрокадр (только isoch/interrupt). Ветка
+// клавиатуры маскирует так же, у bulk этого не делали.
+static uint16_t bulk_mps_for_speed(seL4_CPtr console_ep, uint16_t raw_mps, uint32_t port_speed, bool is_in) {
+    uint16_t mps = raw_mps & 0x7FFu;
+    uint16_t limit;
+    switch (port_speed) {
+        case 4: case 5: limit = 1024; break; // SuperSpeed / SuperSpeedPlus
+        case 3:         limit = 512;  break; // High Speed
+        case 2:         limit = 64;   break; // Low Speed — bulk у него вообще не бывает, но не падаем
+        default:        limit = 64;   break; // Full Speed
+    }
+    if (mps == 0 || mps > limit) {
+        // Печатаем ВСЕГДА, не под LOG_USB: это признак противоречивого
+        // устройства или неверно определённой скорости, и он обязан быть
+        // виден в обычном логе.
+        sys_puthex32(console_ep, is_in ? "[USB]     ВНИМАНИЕ: bulk IN MPS не по скорости линка, был = "
+                                      : "[USB]     ВНИМАНИЕ: bulk OUT MPS не по скорости линка, был = ", raw_mps);
+        sys_puthex32(console_ep, "[USB]       скорость линка (4=SS, 3=HS, 1=FS) = ", port_speed);
+        sys_puthex32(console_ep, "[USB]       беру допустимый максимум = ", limit);
+        mps = limit;
+    }
+    return mps;
+}
+
 // Milestone 3 (закрытие Фазы 14, см. ROADMAP.md/план) — GET_DESCRIPTOR
 // (Configuration): bDeviceClass у Шага 8 часто равен 0 (класс определён на
 // уровне Interface, не Device — типичный паттерн для Mass Storage, ровно
@@ -2438,12 +2623,21 @@ static bool step9_get_configuration_descriptor(seL4_CPtr console_ep, int idx, ui
             // известно, к какому эндпоинту относится companion.
             last_uas_ep_addr = buf[off + 2];
             last_uas_ep_attr = buf[off + 3];
-            last_uas_ep_mps  = (uint16_t)buf[off + 4] | ((uint16_t)buf[off + 5] << 8);
+            // issuse.txt №57 — у UAS все четыре трубы тоже bulk, кламп тот же.
+            last_uas_ep_mps  = bulk_mps_for_speed(console_ep,
+                                   (uint16_t)buf[off + 4] | ((uint16_t)buf[off + 5] << 8),
+                                   port_speed, (buf[off + 2] & 0x80u) != 0);
             last_uas_ep_burst = 0;
             {
                 uint32_t next_off = off + desc_len;
                 last_uas_ep_ss_attr = 0;
-                if (port_speed >= 4 && next_off + 2 <= parse_limit
+                // Граница +4, а не +2: ниже читаются next_off+2 (MaxBurst) и
+                // next_off+3 (bmAttributes). Было +2 — то есть проверялись
+                // только два первых байта, а читались четыре, и на цепочке,
+                // усечённой ровно по границе companion-дескриптора, число
+                // потоков UAS бралось из чужой памяти (буферы соседних
+                // устройств лежат вплотную, по 4096 байт, см. ctrlbuf_vaddr).
+                if (port_speed >= 4 && next_off + 4 <= parse_limit
                     && buf[next_off + 1] == USB_DESC_TYPE_SS_EP_COMPANION && buf[next_off] >= 6) {
                     last_uas_ep_burst = buf[next_off + 2];
                     last_uas_ep_ss_attr = buf[next_off + 3]; // bmAttributes: биты[4:0] = log2(число потоков)
@@ -2486,14 +2680,17 @@ static bool step9_get_configuration_descriptor(seL4_CPtr console_ep, int idx, ui
                 bool is_in = (ep_addr & 0x80u) != 0;
                 if (LOG_USB) sys_puthex32(console_ep, is_in ? "[USB]   Bulk IN эндпоинт, адрес = " : "[USB]   Bulk OUT эндпоинт, адрес = ", ep_addr);
                 if (LOG_USB) sys_puthex32(console_ep, "[USB]     MaxPacketSize = ", ep_mps);
-                if (is_in) { bulk_eps.bulk_in_addr = ep_addr; bulk_eps.bulk_in_mps = ep_mps; }
-                else       { bulk_eps.bulk_out_addr = ep_addr; bulk_eps.bulk_out_mps = ep_mps; }
+                uint16_t ep_mps_ok = bulk_mps_for_speed(console_ep, ep_mps, port_speed, is_in); // issuse.txt №57
+                if (is_in) { bulk_eps.bulk_in_addr = ep_addr; bulk_eps.bulk_in_mps = ep_mps_ok; }
+                else       { bulk_eps.bulk_out_addr = ep_addr; bulk_eps.bulk_out_mps = ep_mps_ok; }
 
                 // SuperSpeed Endpoint Companion Descriptor — следующая
                 // запись СРАЗУ за этим Endpoint Descriptor в ТОЙ ЖЕ
                 // цепочке (не отдельный проход), только если порт SS.
                 uint32_t next_off = off + desc_len;
-                if (port_speed >= 4 && next_off + 2 <= parse_limit
+                // Граница +3: ниже читается next_off+2 (MaxBurst). См.
+                // такую же правку у UAS-ветки выше.
+                if (port_speed >= 4 && next_off + 3 <= parse_limit
                     && buf[next_off + 1] == USB_DESC_TYPE_SS_EP_COMPANION && buf[next_off] >= 6) {
                     uint8_t max_burst = buf[next_off + 2];
                     if (LOG_USB) sys_puthex32(console_ep, "[USB]     MaxBurst (SS Companion) = ", max_burst);
@@ -2796,9 +2993,14 @@ static bool step_hub_configure_slot(seL4_CPtr console_ep, int idx, uint8_t slot_
 static void hub_enqueue_interrupt_listen(int idx) {
     UsbDeviceSlot &dev = g_usb_devices[idx];
     if (dev.hub_int_dci == 0) return; // не было Interrupt-эндпоинта — нечего слушать
+    // Метку ставим ПОСЛЕ проверки выхода: иначе при раннем return шаг
+    // остался бы чужим, и watchdog назвал бы не ту операцию (в
+    // kbd_enqueue_listen порядок такой же).
+    driver_state_step(USB_STEP_HUB_LISTEN); // пошаговый watchdog, см. common.h/UsbStep
     uint32_t len = dev.hub_int_ep_mps ? dev.hub_int_ep_mps : 1;
     uint64_t trb_addr = ring_enqueue_trb(dev.bulkin_ring, to_dev_addr(dev.bounce_paddr), len,
                                           trb_type(TRB_TYPE_NORMAL) | (1u << 2) /*ISP*/ | TRB_IOC);
+    uas_evt_cache_drop(trb_addr);
     dev.hub_int_pending_trb = trb_addr;
     ring_endpoint_doorbell(dev.slot_id, dev.hub_int_dci);
 }
@@ -2824,6 +3026,7 @@ static inline uint32_t kbd_report_len(const UsbDeviceSlot &dev) {
 static void kbd_enqueue_listen(int idx) {
     UsbDeviceSlot &dev = g_usb_devices[idx];
     if (dev.kbd_dci == 0) return;
+    driver_state_step(USB_STEP_KBD_LISTEN); // пошаговый watchdog, см. common.h/UsbStep
     uint32_t len = kbd_report_len(dev);
     // Обнуляем буфер приземления ДО вооружения. Это страница bounce слота,
     // и в ней может лежать всё что угодно от прежнего устройства в этом
@@ -2833,6 +3036,7 @@ static void kbd_enqueue_listen(int idx) {
     for (uint32_t i = 0; i < 8; i++) landing[i] = 0;
     uint64_t trb_addr = ring_enqueue_trb(dev.bulkin_ring, to_dev_addr(dev.bounce_paddr), len,
                                           trb_type(TRB_TYPE_NORMAL) | (1u << 2) /*ISP*/ | TRB_IOC);
+    uas_evt_cache_drop(trb_addr);
     dev.kbd_pending_trb = trb_addr;
     ring_endpoint_doorbell(dev.slot_id, dev.kbd_dci);
 }
@@ -2867,8 +3071,12 @@ static const char kbd_keypad[] = {
 
 constexpr uint8_t KBD_MOD_CTRL  = 0x11; // левый | правый Ctrl
 constexpr uint8_t KBD_MOD_SHIFT = 0x22; // левый | правый Shift
-constexpr uint8_t KBD_LOCK_NUM  = 0x01;
-constexpr uint8_t KBD_LOCK_CAPS = 0x02;
+// Биты совпадают с битовым полем Output Report HID-клавиатуры (bit0
+// NumLock, bit1 CapsLock, bit2 ScrollLock) — так состояние замков
+// отправляется на индикаторы без перекладывания, см. kbd_leds_flush().
+constexpr uint8_t KBD_LOCK_NUM    = 0x01;
+constexpr uint8_t KBD_LOCK_CAPS   = 0x02;
+constexpr uint8_t KBD_LOCK_SCROLL = 0x04;
 constexpr uint32_t KBD_REPEAT_DELAY_MS = 400; // те же 400/40 мс, что у U-Boot
 constexpr uint32_t KBD_REPEAT_RATE_MS  = 40;
 // Пауза перед восстановлением Interrupt-эндпоинта после ошибки и предел
@@ -2876,10 +3084,76 @@ constexpr uint32_t KBD_REPEAT_RATE_MS  = 40;
 // ветки ошибок в poll_hub_interrupts.
 constexpr uint32_t KBD_RECOVER_DELAY_MS = 250;
 constexpr uint8_t  KBD_MAX_RECOVERIES   = 3;
+// Клавиатуру, в отличие от накопителя, не бросаем совсем: после нескольких
+// быстрых попыток просто переходим на редкие. Восстановление её эндпоинта
+// стоит двух команд контроллеру, а "замолчала до переподключения" —
+// худшее, что может случиться с устройством ввода: пользователю нечем
+// даже дать команду. У хаба поведение прежнее (см. usb_int_recover_tick).
+constexpr uint32_t KBD_RECOVER_SLOW_MS  = 2000;
+
+// Навигация и функциональные клавиши. Раньше коды 0x3a-0x4e просто
+// проваливались в "return 0" и клавиша молчала (issuse.txt №8). Кодировка
+// взята та же, что присылают xterm и Linux-консоль, — иначе шелл их не
+// узнает, а вся ценность в том, чтобы вход с клавиатуры был неотличим от
+// входа из minicom.
+//
+// Home/End отданы как ESC [ H / ESC [ F (трёхбайтная форма) СОЗНАТЕЛЬНО:
+// редактор строки в шелле читает после ESC ровно два байта, и короткая
+// форма разбирается им без удлинения разбора. Остальные клавиши короткой
+// формы не имеют — они идут как ESC [ <число> ~, и разбор под них в
+// шелле расширен (см. shell.cpp, ветка ESC).
+struct KbdSeq { uint8_t code; const char *seq; };
+static const KbdSeq kbd_special[] = {
+    { 0x3a, "\x1bOP"    }, // F1
+    { 0x3b, "\x1bOQ"    }, // F2
+    { 0x3c, "\x1bOR"    }, // F3
+    { 0x3d, "\x1bOS"    }, // F4
+    { 0x3e, "\x1b[15~"  }, // F5   (14~ не существует — так в xterm)
+    { 0x3f, "\x1b[17~"  }, // F6   (16~ тоже пропущен)
+    { 0x40, "\x1b[18~"  }, // F7
+    { 0x41, "\x1b[19~"  }, // F8
+    { 0x42, "\x1b[20~"  }, // F9
+    { 0x43, "\x1b[21~"  }, // F10
+    { 0x44, "\x1b[23~"  }, // F11  (22~ пропущен)
+    { 0x45, "\x1b[24~"  }, // F12
+    { 0x49, "\x1b[2~"   }, // Insert
+    { 0x4a, "\x1b[H"    }, // Home
+    { 0x4b, "\x1b[5~"   }, // PageUp
+    { 0x4c, "\x1b[3~"   }, // Delete
+    { 0x4d, "\x1b[F"    }, // End
+    { 0x4e, "\x1b[6~"   }, // PageDown
+};
+
+// Цифровой блок при ВЫКЛЮЧЕННОМ NumLock. Клавиатура в boot-протоколе
+// присылает одни и те же коды независимо от NumLock — раскладку
+// применяет хост, и раньше мы её не применяли вовсе (всегда цифры).
+// Индекс = код - 0x59.
+static const KbdSeq kbd_keypad_nav[] = {
+    { 0x59, "\x1b[F"  }, // KP1 -> End
+    { 0x5a, "\x1b[B"  }, // KP2 -> вниз
+    { 0x5b, "\x1b[6~" }, // KP3 -> PageDown
+    { 0x5c, "\x1b[D"  }, // KP4 -> влево
+    { 0x5e, "\x1b[C"  }, // KP6 -> вправо
+    { 0x5f, "\x1b[H"  }, // KP7 -> Home
+    { 0x60, "\x1b[A"  }, // KP8 -> вверх
+    { 0x61, "\x1b[5~" }, // KP9 -> PageUp
+    { 0x62, "\x1b[2~" }, // KP0 -> Insert
+    { 0x63, "\x1b[3~" }, // KP. -> Delete
+    // KP5 (0x5d) при выключенном NumLock не даёт ничего — как в терминале.
+};
+
+static int kbd_emit_seq(const char *seq, char *out) {
+    int n = 0;
+    while (seq[n] && n < 7) { out[n] = seq[n]; n++; }
+    return n;
+}
 
 // Код клавиши -> байты, как их прислал бы терминал. Возвращает число байт.
 // Замки (CapsLock/NumLock) переключаются здесь же и символов не дают.
-static int kbd_translate(UsbDeviceSlot &dev, uint8_t code, uint8_t mods, char out[4]) {
+// Буфер out[] — 8 байт, а не 4: самая длинная последовательность это
+// ESC [ 1 5 ~ (5 байт, F5-F12). При четырёх байтах запись такой
+// клавиши затирала бы стек вызывающего.
+static int kbd_translate(UsbDeviceSlot &dev, uint8_t code, uint8_t mods, char out[8]) {
     bool shift = (mods & KBD_MOD_SHIFT) != 0;
     bool ctrl  = (mods & KBD_MOD_CTRL) != 0;
     if (code >= 0x04 && code <= 0x1d) { // буквы
@@ -2900,19 +3174,38 @@ static int kbd_translate(UsbDeviceSlot &dev, uint8_t code, uint8_t mods, char ou
     // в диапазон цифрового блока, где у U-Boot на её месте ноль, и на
     // европейских/русских клавиатурах просто молчала бы.
     if (code == 0x64) { out[0] = shift ? '|' : '\\'; return 1; }
+    // Цифровой блок: при выключенном NumLock это навигация, а не цифры.
+    // Арифметические клавиши (/ * - + Enter) и KP= от NumLock не зависят —
+    // они обрабатываются общей таблицей ниже в любом случае.
+    if (code >= 0x59 && code <= 0x63 && !(dev.kbd_locks & KBD_LOCK_NUM)) {
+        for (unsigned i = 0; i < sizeof(kbd_keypad_nav) / sizeof(kbd_keypad_nav[0]); i++) {
+            if (kbd_keypad_nav[i].code == code) return kbd_emit_seq(kbd_keypad_nav[i].seq, out);
+        }
+        return 0; // KP5 при выключенном NumLock молчит
+    }
     if (code >= 0x54 && code <= 0x67) {
         char c = kbd_keypad[code - 0x54];
         if (!c) return 0;
         out[0] = c;
         return 1;
     }
+    // Функциональные и навигационные — таблица kbd_special выше.
+    for (unsigned i = 0; i < sizeof(kbd_special) / sizeof(kbd_special[0]); i++) {
+        if (kbd_special[i].code == code) return kbd_emit_seq(kbd_special[i].seq, out);
+    }
     if (code >= 0x4f && code <= 0x52) { // стрелки -> ESC [ C/D/B/A, их шелл уже разбирает
         static const char dir[4] = { 'C', 'D', 'B', 'A' }; // вправо, влево, вниз, вверх
         out[0] = 0x1b; out[1] = '['; out[2] = dir[code - 0x4f];
         return 3;
     }
-    if (code == 0x39) { dev.kbd_locks ^= KBD_LOCK_CAPS; return 0; }
-    if (code == 0x53) { dev.kbd_locks ^= KBD_LOCK_NUM;  return 0; }
+    // Замки сами ничего не печатают, но меняют состояние, которое надо
+    // отразить на индикаторах. Сам control-запрос отсюда НЕ делаем: эта
+    // функция зовётся и из разбора отчёта, и из автоповтора, оба раза
+    // внутри тика, где блокироваться нельзя. Ставим флаг — отправит
+    // kbd_leds_flush() из usb_int_recover_tick().
+    if (code == 0x39) { dev.kbd_locks ^= KBD_LOCK_CAPS; dev.kbd_leds_dirty = true; return 0; }
+    if (code == 0x47) { dev.kbd_locks ^= KBD_LOCK_SCROLL; dev.kbd_leds_dirty = true; return 0; }
+    if (code == 0x53) { dev.kbd_locks ^= KBD_LOCK_NUM;  dev.kbd_leds_dirty = true; return 0; }
     return 0;
 }
 
@@ -2920,6 +3213,7 @@ static int kbd_translate(UsbDeviceSlot &dev, uint8_t code, uint8_t mods, char ou
 // сейчас нажаты"), а не событие, поэтому новые нажатия — это коды, которых
 // не было в прошлом отчёте.
 static void kbd_process_report(int idx, uint32_t actual) {
+    driver_state_step(USB_STEP_KBD_REPORT); // пошаговый watchdog, см. common.h/UsbStep
     UsbDeviceSlot &dev = g_usb_devices[idx];
     volatile uint8_t *rep = bounce_vaddr(idx);
     uint8_t now[8];
@@ -2932,7 +3226,7 @@ static void kbd_process_report(int idx, uint32_t actual) {
     if (now[2] == 0x01) return;
 
     uint8_t mods = now[0];
-    char out[32];
+    char out[64]; // до шести новых клавиш за отчёт, по 5 байт каждая
     int n = 0;
     uint8_t newest = 0;
     for (int i = 2; i < 8; i++) {
@@ -2941,7 +3235,7 @@ static void kbd_process_report(int idx, uint32_t actual) {
         bool was = false;
         for (int j = 2; j < 8; j++) if (dev.kbd_old[j] == k) { was = true; break; }
         if (was) continue;
-        char tmp[4];
+        char tmp[8]; // см. kbd_translate: до 5 байт на одну клавишу
         int m = kbd_translate(dev, k, mods, tmp);
         for (int t = 0; t < m && n < (int)sizeof(out); t++) out[n++] = tmp[t];
         if (m > 0) newest = k; // замки в автоповтор не попадают — они ничего не печатают
@@ -2970,7 +3264,7 @@ static void kbd_repeat_tick(void) {
         UsbDeviceSlot &dev = g_usb_devices[idx];
         if (!dev.in_use || !dev.kbd || dev.kbd_repeat_key == 0) continue;
         if (now < dev.kbd_repeat_at) continue;
-        char tmp[4];
+        char tmp[8]; // см. kbd_translate
         int m = kbd_translate(dev, dev.kbd_repeat_key, dev.kbd_repeat_mods, tmp);
         if (m > 0) kbd_inject(tmp, m);
         dev.kbd_repeat_at = now + (uint64_t)KBD_REPEAT_RATE_MS * g_cntfrq / 1000;
@@ -2997,11 +3291,17 @@ constexpr uint16_t USB_PORT_FEAT_C_PORT_RESET      = 20;
 // продолжал репортить его на КАЖДОМ interrupt-опросе бесконечно (см.
 // живой лог — один и тот же bitmap/DIAG на каждом тике без остановки).
 constexpr uint16_t USB_PORT_FEAT_C_PORT_LINK_STATE = 25;
+// issuse.txt №27 — НАЙДЕНО НА ЖИВОМ ЖЕЛЕЗЕ 2026-11-08, ТОТ ЖЕ КЛАСС, что
+// C_PORT_LINK_STATE выше. У SS-порта wPortChange несёт ещё и
+// C_BH_PORT_RESET (бит5, USB 3.x spec Table 10-12) — "Warm Reset
+// завершён". Его в коде не было ВООБЩЕ, снять было нечем.
+constexpr uint16_t USB_PORT_FEAT_C_BH_PORT_RESET   = 29;
 constexpr uint16_t USB_PORT_STAT_CONNECTION = 0x0001; // wPortStatus, бит0
 constexpr uint16_t USB_PORT_STAT_LOW_SPEED  = 0x0200;  // wPortStatus, бит9
 constexpr uint16_t USB_PORT_STAT_HIGH_SPEED = 0x0400;  // wPortStatus, бит10 (ни один из двух = Full-Speed)
 constexpr uint16_t USB_PORT_STAT_C_RESET    = 0x0010;  // wPortChange, бит4
 constexpr uint16_t USB_PORT_STAT_C_LINK_STATE = 0x0040; // wPortChange, бит6 (SS)
+constexpr uint16_t USB_PORT_STAT_C_BH_RESET  = 0x0020;  // wPortChange, бит5 (SS) — см. USB_PORT_FEAT_C_BH_PORT_RESET
 // Остальные биты изменения порта (USB 2.0 Table 11-22, USB 3.x Table 10-12)
 // и их селекторы CLEAR_FEATURE (Table 11-17 / 10-9). Бит изменения, который
 // никто не сбросил, хаб репортит на КАЖДОМ опросе своего Interrupt-
@@ -3049,6 +3349,17 @@ static bool cond_hub_port_c_reset() {
                               g_hub_wait_status, g_hub_wait_change)) return false;
     return (g_hub_wait_change & USB_PORT_STAT_C_RESET) != 0;
 }
+// Пауза, которая НЕ выглядит для сторожа зависанием: wait_ms() на каждом
+// витке дёргает driver_state_progress(). Предикат, который никогда не
+// истинен, превращает её в честный sleep на весь бюджет.
+static bool cond_never() { return false; }
+
+// issuse.txt №33 — результат ОДНОЙ попытки синхронного подключения порта
+// хаба. RETRY — отказ, который в эталоне (hub_port_connect в Linux)
+// лечится повтором всей последовательности; FINAL — отказ, который
+// повтором не лечится (кончились слоты устройств, том не exFAT), и
+// повторять его значит молча терять время при каждом скане.
+enum class HubSyncRes : uint8_t { OK, RETRY, FINAL };
 
 // Форвард-декларации — определены значительно ниже по файлу (рядом с
 // try_enumerate_port()/enumerate_and_mount_device(), см. Milestone A1/B3/B4),
@@ -3092,7 +3403,7 @@ static void usb_slot_release_failed(seL4_CPtr console_ep, int idx, const char *r
 // скоростью. Используется и статическим сканом при перечислении хаба
 // (step_hub_scan_downstream_ports, B2/B3), и динамическим опросом
 // interrupt-эндпоинта (poll_hub_interrupts, B4) — не дублируем.
-static void hub_handle_port_connect(seL4_CPtr console_ep, int idx, uint8_t hp) {
+static HubSyncRes hub_handle_port_connect_once(seL4_CPtr console_ep, int idx, uint8_t hp) {
     UsbDeviceSlot &dev = g_usb_devices[idx];
     bool hub_is_ss = (dev.found.device_protocol == 3);
     if (LOG_USB) sys_puthex32(console_ep, "[USB]   Хаб-порт с устройством: ", hp);
@@ -3111,15 +3422,21 @@ static void hub_handle_port_connect(seL4_CPtr console_ep, int idx, uint8_t hp) {
         // сброса; сбрасываем ТОЛЬКО если реально не поднялся сам.
         uint16_t status = 0, change = 0;
         if (!hub_get_port_status(console_ep, idx, dev.slot_id, hp, status, change)) {
+            // issuse.txt №9/№33 — НЕ ПОВТОРЯТЬ. Это отказ САМОГО ХАБА на
+            // control-уровне, а не "устройство не успело": повтор добавит
+            // ещё control-запросов к тому, кто уже не отвечает. Ровно
+            // накопление таких запросов и описано как спусковой крючок
+            // стопора PCIe (см. №9 и закрытый №27).
             sys_puts(console_ep, "[USB]     ОШИБКА: GET_PORT_STATUS не удался.\n");
-            return;
+            return HubSyncRes::FINAL;
         }
         uint16_t pls = (status >> 5) & 0xFu; // Port Link State, биты [8:5]
         if (LOG_USB) sys_puthex32(console_ep, "[USB]     Port Link State ДО сброса = ", pls);
         if (pls != 0) { // не поднялся сам — пробуем явный Hot Reset как раньше (запасной путь)
             if (!hub_set_port_feature(console_ep, idx, dev.slot_id, hp, USB_PORT_FEAT_RESET)) {
+                // issuse.txt №9/№33 — отказ хаба, не устройства: не повторяем.
                 sys_puts(console_ep, "[USB]     ОШИБКА: SET_PORT_FEATURE(RESET) не удался.\n");
-                return;
+                return HubSyncRes::FINAL;
             }
             g_hub_wait_idx = idx; g_hub_wait_slot_id = dev.slot_id; g_hub_wait_port = hp;
             bool reset_done = wait_ms(500, cond_hub_port_c_reset);
@@ -3128,22 +3445,23 @@ static void hub_handle_port_connect(seL4_CPtr console_ep, int idx, uint8_t hp) {
             if (!reset_done) {
                 sys_puts(console_ep, "[USB]     ОШИБКА: порт не сообщил о завершении сброса за 500мс.\n");
                 hub_clear_port_feature(console_ep, idx, dev.slot_id, hp, USB_PORT_FEAT_C_PORT_CONNECTION);
-                return;
+                return HubSyncRes::RETRY;
             }
             pls = (status >> 5) & 0xFu;
             if (LOG_USB) sys_puthex32(console_ep, "[USB]     Port Link State ПОСЛЕ сброса = ", pls);
         }
         hub_clear_port_feature(console_ep, idx, dev.slot_id, hp, USB_PORT_FEAT_C_PORT_CONNECTION);
         if (pls != 0) { // 0 = U0 (линк активен) — см. USB 3.x spec Table 10-11
-            sys_puts(console_ep, "[USB]     ПРЕДУПРЕЖДЕНИЕ: SuperSpeed-порт не поднялся до U0 — устройство честно пропущено.\n");
-            return;
+            sys_puts(console_ep, "[USB]     ПРЕДУПРЕЖДЕНИЕ: SuperSpeed-порт не поднялся до U0.\n");
+            return HubSyncRes::RETRY;
         }
         if (LOG_USB) sys_puts(console_ep, "[USB]     Скорость: SuperSpeed\n");
         device_speed = 4;
     } else {
         if (!hub_set_port_feature(console_ep, idx, dev.slot_id, hp, USB_PORT_FEAT_RESET)) {
+            // issuse.txt №9/№33 — отказ хаба, не устройства: не повторяем.
             sys_puts(console_ep, "[USB]     ОШИБКА: SET_PORT_FEATURE(RESET) не удался.\n");
-            return;
+            return HubSyncRes::FINAL;
         }
         g_hub_wait_idx = idx; g_hub_wait_slot_id = dev.slot_id; g_hub_wait_port = hp;
         bool reset_done = wait_ms(500, cond_hub_port_c_reset);
@@ -3154,7 +3472,7 @@ static void hub_handle_port_connect(seL4_CPtr console_ep, int idx, uint8_t hp) {
         hub_clear_port_feature(console_ep, idx, dev.slot_id, hp, USB_PORT_FEAT_C_PORT_CONNECTION);
         if (!reset_done) {
             sys_puts(console_ep, "[USB]     ОШИБКА: порт не сообщил о завершении сброса за 500мс.\n");
-            return;
+            return HubSyncRes::RETRY;
         }
         bool low_speed = (status & USB_PORT_STAT_LOW_SPEED) != 0;
         bool high_speed = (status & USB_PORT_STAT_HIGH_SPEED) != 0;
@@ -3172,7 +3490,7 @@ static void hub_handle_port_connect(seL4_CPtr console_ep, int idx, uint8_t hp) {
     int child_idx = find_free_device_slot();
     if (child_idx < 0) {
         sys_puts(console_ep, "[USB]     ПРЕДУПРЕЖДЕНИЕ: нет свободных слотов под устройство за хабом (USB_MAX_DEVICES исчерпан).\n");
-        return;
+        return HubSyncRes::FINAL;
     }
     g_usb_devices[child_idx].found = UsbFoundDevice{};
     g_usb_devices[child_idx].bulk_eps = UsbBulkEndpoints{};
@@ -3197,7 +3515,7 @@ static void hub_handle_port_connect(seL4_CPtr console_ep, int idx, uint8_t hp) {
                     || (g_usb_devices[child_idx].kbd && g_usb_devices[child_idx].kbd_dci != 0));
     if (!child_ok) {
         usb_slot_release_failed(console_ep, child_idx, "устройство за хабом не перечислилось");
-        return;
+        return HubSyncRes::RETRY;
     }
     if (child_is_hub) {
         // Хаб-за-хабом — не "смонтирован" в exFAT-смысле, отдельное
@@ -3212,8 +3530,61 @@ static void hub_handle_port_connect(seL4_CPtr console_ep, int idx, uint8_t hp) {
         // step_kbd_configure().
     } else if (!g_usb_devices[child_idx].storage_mounted) {
         usb_slot_release_failed(console_ep, child_idx, "exFAT не смонтировался: не exFAT / повреждён / не тот раздел");
+        return HubSyncRes::FINAL;
     } else {
         usb_print_device_summary(console_ep, child_idx);
+    }
+    return HubSyncRes::OK;
+}
+
+// issuse.txt №33 — ПОВТОРЫ И В СИНХРОННОМ ПУТИ.
+// Весь механизм повторов (HUB_CONN_MAX_ATTEMPTS, RETRY_WAIT/RETRY_CHECK)
+// жил ТОЛЬКО в асинхронной стейт-машине, то есть работал только на
+// горячем подключении. Синхронным путём идёт статический скан
+// downstream-портов хаба (step_hub_scan_downstream_ports) — то есть
+// накопитель, уже стоящий за хабом НА ЗАГРУЗКЕ, сдавался с ПЕРВОЙ
+// попытки. Живая улика: "порт не сообщил о завершении сброса за 500мс"
+// БЕЗ добавки "— исчерпаны все попытки подряд" (её печатает только
+// hub_conn_fail() асинхронного пути), и плата после этой строки встала.
+// Эталон (hub_port_connect в Linux) гоняет PORT_INIT_TRIES для ЛЮБОГО
+// подключения и не различает "при загрузке" и "на горячую".
+// Повторяем ровно то же и в том же количестве, что асинхронный путь, с
+// той же паузой и с той же проверкой "устройство ещё на порту" (иначе
+// три попытки подряд на ПУСТОМ порту — чистая потеря 1.5 с на каждом
+// скане). Число попыток держим в отдельной константе, потому что
+// HUB_CONN_MAX_ATTEMPTS объявлена НИЖЕ по файлу; static_assert рядом с
+// ней не даст им разъехаться.
+constexpr uint8_t HUB_SYNC_MAX_ATTEMPTS = 3;
+constexpr uint32_t HUB_SYNC_RETRY_DELAY_MS = 200; // как msleep(200) в эталоне
+
+// ПОВТОРЯЕМ ТОЛЬКО ОТКАЗЫ УСТРОЙСТВА, НЕ ХАБА (уточнено 2026-11-09 по
+// живому регрессу). Первая версия возвращала RETRY на любой отказ, включая
+// "хаб не ответил на GET_PORT_STATUS/SET_PORT_FEATURE" — и втрое
+// увеличивала число control-запросов к хабу, который уже не отвечает. На
+// холодной загрузке с двумя накопителями за хабом это дало стопор PCIe при
+// перечислении ВТОРОГО устройства (до правки оба тома поднимались). Эталон
+// различает так же: он повторяет port_init, а не общение с хабом.
+static void hub_handle_port_connect(seL4_CPtr console_ep, int idx, uint8_t hp) {
+    UsbDeviceSlot &dev = g_usb_devices[idx];
+    for (uint8_t attempt = 1; ; attempt++) {
+        HubSyncRes r = hub_handle_port_connect_once(console_ep, idx, hp);
+        if (r == HubSyncRes::OK || r == HubSyncRes::FINAL) return;
+        if (attempt >= HUB_SYNC_MAX_ATTEMPTS) {
+            // Текст ровно как у hub_conn_fail(): по логу должно быть
+            // видно, что попытки БЫЛИ и кончились, а не что сдались сразу.
+            sys_puts(console_ep, "[USB]     ОШИБКА: подключение порта хаба — исчерпаны все попытки подряд.\n");
+            return;
+        }
+        // Пауза перед повтором — и проверка, что устройство вообще ещё
+        // там. Ушло — это штатный исход, молчим.
+        wait_ms(HUB_SYNC_RETRY_DELAY_MS, cond_never);
+        uint16_t status = 0, change = 0;
+        if (!hub_get_port_status(console_ep, idx, dev.slot_id, hp, status, change)) {
+            sys_puts(console_ep, "[USB]     ОШИБКА: хаб не ответил на GET_PORT_STATUS перед повтором.\n");
+            return;
+        }
+        if (!(status & USB_PORT_STAT_CONNECTION)) return;
+        sys_puthex32(console_ep, "[USB]     повтор подключения порта хаба, попытка ", attempt + 1);
     }
 }
 
@@ -3251,6 +3622,8 @@ enum class HubConnSt : uint8_t {
     SS_PRECHECK, SS_RESET_SET, SS_RESET_POLL, SS_CLEAR_C_RESET, SS_CLEAR_C_CONN,
     NONSS_RESET_SET, NONSS_RESET_POLL, NONSS_CLEAR_C_RESET, NONSS_CLEAR_C_CONN,
     START_ENUM,
+    RETRY_WAIT,  // пауза перед повтором всей последовательности, см. hub_conn_fail()
+    RETRY_CHECK, // ...и проверка, что устройство вообще ещё на порту
 };
 static HubConnSt g_hub_conn_state = HubConnSt::IDLE;
 static AsyncCtrl  g_hub_conn_actrl;
@@ -3263,16 +3636,32 @@ static bool       g_hub_conn_reset_ok = false;
 static uint16_t   g_hub_conn_status = 0;          // последний прочитанный wPortStatus (для финального speed-check)
 static uint16_t   g_hub_conn_pls = 0;              // (SS) Port Link State, биты[8:5]
 static uint64_t   g_hub_conn_poll_deadline = 0;    // общий бюджет цикла RESET_POLL — как у исходного wait_ms(500,...)
+// Повторы всей последовательности подключения. Эталон (hub_port_connect в
+// Linux) гоняет её до PORT_INIT_TRIES = 4 раз, а внутри ещё дважды
+// пробует SET_ADDRESS: устройство сплошь и рядом не отвечает с первого
+// раза. Мы сдавались с первой попытки — живой отказ 2026-09-12: флешка,
+// воткнутая в хаб, давала "Address Device завершился с кодом 4" и не
+// появлялась вовсе, хотя та же флешка нормально поднималась при usbreset.
+constexpr uint8_t HUB_CONN_MAX_ATTEMPTS = 3;
+constexpr uint32_t HUB_CONN_RETRY_DELAY_MS = 200; // пауза между попытками, как msleep(200) в эталоне
+// issuse.txt №33 — синхронный путь повторяет ровно столько же и с той же
+// паузой. Константы там объявлены раньше по файлу (нужны выше), поэтому
+// сверяем их здесь — иначе правка одной из пар разъедется молча.
+static_assert(HUB_SYNC_MAX_ATTEMPTS == HUB_CONN_MAX_ATTEMPTS, "повторы синхронного и асинхронного путей разъехались");
+static_assert(HUB_SYNC_RETRY_DELAY_MS == HUB_CONN_RETRY_DELAY_MS, "паузы между повторами разъехались");
+static uint8_t    g_hub_conn_attempt = 0;
+static uint64_t   g_hub_conn_retry_at = 0;
 
-static void hub_conn_async_start(seL4_CPtr console_ep, int idx, uint8_t hp) {
-    if (g_hub_conn_state != HubConnSt::IDLE) return; // уже что-то в процессе, см. комментарий выше
-    UsbDeviceSlot &dev = g_usb_devices[idx];
-    g_hub_conn_idx = idx;
-    g_hub_conn_port = hp;
+// Первый запрос последовательности для уже выбранных g_hub_conn_idx/port.
+// Отдельно от hub_conn_async_start(), потому что повтор попытки заходит
+// сюда же, не трогая счётчик попыток.
+static void hub_conn_issue_first_request(seL4_CPtr console_ep) {
+    UsbDeviceSlot &dev = g_usb_devices[g_hub_conn_idx];
+    uint8_t hp = g_hub_conn_port;
     g_hub_conn_is_ss = (dev.found.device_protocol == 3);
     g_hub_conn_reset_needed = true;
     if (LOG_USB) sys_puthex32(console_ep, "[USB]   Хаб-порт с устройством: ", hp);
-    volatile uint8_t *buf = ctrlbuf_vaddr(idx);
+    volatile uint8_t *buf = ctrlbuf_vaddr(g_hub_conn_idx);
     buf[0] = buf[1] = buf[2] = buf[3] = 0;
     if (g_hub_conn_is_ss) {
         async_ctrl_in_start(g_hub_conn_actrl, dev.ep0_ring, dev.slot_id, 0xA3, USB_HUB_REQ_GET_STATUS, 0, hp, 4, dev.ctrl_buf_paddr);
@@ -3281,6 +3670,42 @@ static void hub_conn_async_start(seL4_CPtr console_ep, int idx, uint8_t hp) {
         async_ctrl_no_data_start(g_hub_conn_actrl, dev.ep0_ring, dev.slot_id, 0x23, USB_HUB_REQ_SET_FEATURE, USB_PORT_FEAT_RESET, hp);
         g_hub_conn_state = HubConnSt::NONSS_RESET_SET;
     }
+}
+
+// Неудача текущей попытки: пока попытки есть — пауза и вся
+// последовательность заново (со сбросом порта, как в эталоне), иначе
+// честное сообщение и выход. Сообщение печатается ТОЛЬКО на последней
+// попытке: промежуточная неудача — штатная часть подключения.
+static void hub_conn_fail(seL4_CPtr console_ep, const char *reason) {
+    g_hub_conn_attempt++;
+    if (g_hub_conn_attempt < HUB_CONN_MAX_ATTEMPTS) {
+        g_hub_conn_retry_at = read_cntvct() + (uint64_t)HUB_CONN_RETRY_DELAY_MS * g_cntfrq / 1000;
+        g_hub_conn_state = HubConnSt::RETRY_WAIT;
+        return;
+    }
+    sys_puts(console_ep, "[USB]     ОШИБКА: ");
+    sys_puts(console_ep, reason);
+    // Без числа прописью: раньше здесь было "(три попытки подряд)", и при
+    // изменении HUB_CONN_MAX_ATTEMPTS текст начал бы врать.
+    sys_puts(console_ep, " — исчерпаны все попытки подряд.\n");
+    g_hub_conn_state = HubConnSt::IDLE;
+}
+
+// "Сейчас начинать подключение нельзя". Два повода, и оба обязаны
+// учитываться ВЕЗДЕ, где решается, снимать ли C_PORT_CONNECTION: сама
+// стейт-машина занята, либо ещё не исполнена заявка на лечение EP0 после
+// прошлого провала (класть TRB в кольцо, которому вот-вот переставят
+// dequeue-указатель, значит потерять их сразу).
+static inline bool hub_conn_busy() {
+    return g_hub_conn_state != HubConnSt::IDLE || ep0_recover_pending();
+}
+
+static void hub_conn_async_start(seL4_CPtr console_ep, int idx, uint8_t hp) {
+    if (hub_conn_busy()) return; // уже что-то в процессе, см. комментарий выше
+    g_hub_conn_idx = idx;
+    g_hub_conn_port = hp;
+    g_hub_conn_attempt = 0;
+    hub_conn_issue_first_request(console_ep);
 }
 
 // Вызывается КАЖДЫЙ heartbeat-тик из main() — НЕ блокируется никогда,
@@ -3298,8 +3723,10 @@ static void hub_conn_async_tick(seL4_CPtr console_ep) {
     case HubConnSt::SS_PRECHECK: {
         if (!async_ctrl_tick(g_hub_conn_actrl)) return;
         if (g_hub_conn_actrl.state != AsyncCtrl::DONE || g_hub_conn_actrl.actual_length < 4) {
-            sys_puts(console_ep, "[USB]     ОШИБКА: GET_PORT_STATUS не удался.\n");
-            g_hub_conn_state = HubConnSt::IDLE; return;
+            // Первый шаг последовательности для SS-хаба — такой же повод
+            // повторить, как и все остальные (раньше единственный тут
+            // сдавался сразу, мимо hub_conn_fail).
+            hub_conn_fail(console_ep, "GET_PORT_STATUS не удался"); return;
         }
         volatile uint8_t *buf = ctrlbuf_vaddr(idx);
         g_hub_conn_status = (uint16_t)buf[0] | ((uint16_t)buf[1] << 8);
@@ -3319,8 +3746,7 @@ static void hub_conn_async_tick(seL4_CPtr console_ep) {
     case HubConnSt::SS_RESET_SET: {
         if (!async_ctrl_tick(g_hub_conn_actrl)) return;
         if (g_hub_conn_actrl.state != AsyncCtrl::DONE) {
-            sys_puts(console_ep, "[USB]     ОШИБКА: SET_PORT_FEATURE(RESET) не удался.\n");
-            g_hub_conn_state = HubConnSt::IDLE; return;
+            hub_conn_fail(console_ep, "SET_PORT_FEATURE(RESET) не удался"); return;
         }
         g_hub_conn_poll_deadline = read_cntvct() + 500ull * g_cntfrq / 1000;
         volatile uint8_t *buf = ctrlbuf_vaddr(idx);
@@ -3365,8 +3791,7 @@ static void hub_conn_async_tick(seL4_CPtr console_ep) {
     case HubConnSt::SS_CLEAR_C_CONN: {
         if (!async_ctrl_tick(g_hub_conn_actrl)) return;
         if (g_hub_conn_reset_needed && !g_hub_conn_reset_ok) {
-            sys_puts(console_ep, "[USB]     ОШИБКА: порт не сообщил о завершении сброса за 500мс.\n");
-            g_hub_conn_state = HubConnSt::IDLE; return;
+            hub_conn_fail(console_ep, "порт не сообщил о завершении сброса за 500мс"); return;
         }
         if (g_hub_conn_reset_needed) g_hub_conn_pls = (g_hub_conn_status >> 5) & 0xFu;
         if (LOG_USB) sys_puthex32(console_ep, "[USB]     Port Link State ПОСЛЕ сброса = ", g_hub_conn_pls);
@@ -3382,8 +3807,7 @@ static void hub_conn_async_tick(seL4_CPtr console_ep) {
     case HubConnSt::NONSS_RESET_SET: {
         if (!async_ctrl_tick(g_hub_conn_actrl)) return;
         if (g_hub_conn_actrl.state != AsyncCtrl::DONE) {
-            sys_puts(console_ep, "[USB]     ОШИБКА: SET_PORT_FEATURE(RESET) не удался.\n");
-            g_hub_conn_state = HubConnSt::IDLE; return;
+            hub_conn_fail(console_ep, "SET_PORT_FEATURE(RESET) не удался"); return;
         }
         g_hub_conn_poll_deadline = read_cntvct() + 500ull * g_cntfrq / 1000;
         volatile uint8_t *buf = ctrlbuf_vaddr(idx);
@@ -3427,8 +3851,7 @@ static void hub_conn_async_tick(seL4_CPtr console_ep) {
     case HubConnSt::NONSS_CLEAR_C_CONN: {
         if (!async_ctrl_tick(g_hub_conn_actrl)) return;
         if (!g_hub_conn_reset_ok) {
-            sys_puts(console_ep, "[USB]     ОШИБКА: порт не сообщил о завершении сброса за 500мс.\n");
-            g_hub_conn_state = HubConnSt::IDLE; return;
+            hub_conn_fail(console_ep, "порт не сообщил о завершении сброса за 500мс"); return;
         }
         bool low_speed = (g_hub_conn_status & USB_PORT_STAT_LOW_SPEED) != 0;
         bool high_speed = (g_hub_conn_status & USB_PORT_STAT_HIGH_SPEED) != 0;
@@ -3478,7 +3901,11 @@ static void hub_conn_async_tick(seL4_CPtr console_ep) {
         bool child_ok = g_usb_devices[child_idx].found.found && (child_is_hub || g_usb_devices[child_idx].bulk_eps.found
                     || (g_usb_devices[child_idx].kbd && g_usb_devices[child_idx].kbd_dci != 0));
         if (!child_ok) {
-            usb_slot_release_failed(console_ep, child_idx, "устройство за хабом не перечислилось");
+            // Слот отдаём молча: про неудачу скажет hub_conn_fail(), и только
+            // когда кончились попытки (см. HUB_CONN_MAX_ATTEMPTS).
+            unmount_usb_storage(console_ep, child_idx, /*hardware_alive=*/true);
+            hub_conn_fail(console_ep, "устройство за хабом не перечислилось");
+            return;
         } else if (child_is_hub) {
             if (LOG_USB) sys_puthex32(console_ep, "[USB]     Хаб за хабом подключён и опрошен, портов = ", g_usb_devices[child_idx].hub_num_ports);
         } else if (g_usb_devices[child_idx].kbd) {
@@ -3494,6 +3921,46 @@ static void hub_conn_async_tick(seL4_CPtr console_ep) {
             usb_print_device_summary(console_ep, child_idx);
         }
         g_hub_conn_state = HubConnSt::IDLE;
+        return;
+    }
+
+    case HubConnSt::RETRY_WAIT: {
+        if (read_cntvct() < g_hub_conn_retry_at) return;
+        // Хаб ещё на месте? Если его самого выдернули, повторять нечего.
+        if (!dev.in_use) { g_hub_conn_state = HubConnSt::IDLE; return; }
+        // EP0 хаба ещё лечат после провала прошлой попытки (заявку
+        // оставил async_ctrl_tick, исполняет usb_int_recover_tick) —
+        // ждём. Положить новые TRB в кольцо, у которого сейчас переставят
+        // dequeue-указатель, значит потерять их сразу.
+        if (ep0_recover_pending()) return;
+        // Устройство ещё на порту? Самая частая причина неудачи
+        // энумерации — его просто выдернули. Раньше мы этого не
+        // проверяли и делали все оставшиеся попытки по ~700 мс каждая,
+        // всё это время блокируя разбор битовой карты ЭТОГО хаба целиком
+        // (см. poll_hub_interrupts) — то есть и подключения на других
+        // его портах. Спрашиваем хаб напрямую, тем же асинхронным
+        // GET_PORT_STATUS, что и SS-ветка.
+        volatile uint8_t *buf = ctrlbuf_vaddr(idx);
+        buf[0] = buf[1] = buf[2] = buf[3] = 0;
+        async_ctrl_in_start(g_hub_conn_actrl, dev.ep0_ring, dev.slot_id, 0xA3, USB_HUB_REQ_GET_STATUS, 0, hp, 4, dev.ctrl_buf_paddr);
+        g_hub_conn_state = HubConnSt::RETRY_CHECK;
+        return;
+    }
+
+    case HubConnSt::RETRY_CHECK: {
+        if (!async_ctrl_tick(g_hub_conn_actrl)) return;
+        if (g_hub_conn_actrl.state != AsyncCtrl::DONE || g_hub_conn_actrl.actual_length < 4) {
+            // Не смогли даже спросить — хаб сам плох, повторять смысла нет.
+            sys_puts(console_ep, "[USB]     ОШИБКА: хаб не ответил на GET_PORT_STATUS перед повтором.\n");
+            g_hub_conn_state = HubConnSt::IDLE; return;
+        }
+        volatile uint8_t *buf = ctrlbuf_vaddr(idx);
+        uint16_t st = (uint16_t)buf[0] | ((uint16_t)buf[1] << 8);
+        if (!(st & USB_PORT_STAT_CONNECTION)) {
+            // Устройство ушло — это не ошибка, а штатный исход: молча в IDLE.
+            g_hub_conn_state = HubConnSt::IDLE; return;
+        }
+        hub_conn_issue_first_request(console_ep);
         return;
     }
 
@@ -3571,6 +4038,54 @@ static int find_device_behind_hub(int hub_idx, uint8_t hub_port) {
     return -1;
 }
 
+// Снять ВСЁ, что висит ЗА устройством idx, не снимая самого idx.
+// Нужна везде, где исчезает целая ветка дерева: выдернули хаб с
+// корневого порта, или порт хаба сменил состояние подключения.
+//
+// Почему в два проезда. Сначала помечаем поддерево целиком, и только
+// потом сносим — от самых глубоких к корню. Иначе
+// find_device_behind_hub() перестаёт находить потомков в тот момент,
+// когда у их родителя сбросили in_use, и внуки остаются навсегда
+// in_use с мёртвыми слотами xHCI. Именно этот пробел давал дубликаты
+// тома в df (issuse.txt №45): слот живёт, имя тома у него то же, а
+// VFS разрешает имя в ПЕРВЫЙ подходящий слот — то есть в мёртвый.
+//
+// Сам idx оставляем вызывающему: у корневого порта и у порта хаба
+// разный текст сообщения, и печатать его здесь значило бы соврать в
+// одном из двух случаев.
+static void release_children_of(seL4_CPtr console_ep, int idx) {
+    bool dying[USB_MAX_DEVICES] = {false};
+    dying[idx] = true;
+    for (int pass = 0; pass < USB_MAX_DEVICES; pass++) {
+        bool grew = false;
+        for (int c = 0; c < USB_MAX_DEVICES; c++) {
+            if (dying[c] || !g_usb_devices[c].in_use) continue;
+            if (!g_usb_devices[c].behind_hub) continue;
+            int par = g_usb_devices[c].parent_hub_idx;
+            if (par >= 0 && par < USB_MAX_DEVICES && dying[par]) { dying[c] = true; grew = true; }
+        }
+        if (!grew) break;
+    }
+    for (int tier = USB_MAX_DEVICES; tier >= 1; tier--) {
+        for (int c = 0; c < USB_MAX_DEVICES; c++) {
+            if (c == idx || !dying[c] || !g_usb_devices[c].in_use) continue;
+            if (g_usb_devices[c].hub_tier != tier) continue;
+            if (g_usb_devices[c].kbd) {
+                sys_puts(console_ep, "[USB]   Каскадное отключение: клавиатура\n");
+            } else if (g_usb_devices[c].found.device_class == USB_CLASS_HUB) {
+                sys_puts(console_ep, "[USB]   Каскадное отключение: хаб\n");
+            } else {
+                char cname[32];
+                my_strcpy(cname, g_usb_devices[c].volume_name);
+                sys_puts(console_ep, "[USB]   Каскадное отключение: /mnt/");
+                sys_puts(console_ep, cname);
+                sys_puts(console_ep, "\n");
+            }
+            unmount_usb_storage(console_ep, c);
+        }
+    }
+}
+
 // Milestone B4 (Фаза 15) — отключение НА КОНКРЕТНОМ downstream-порту
 // хаба (не сам хаб). Если на этом порту ничего не было смонтировано
 // (например, был FS/LS и честно пропущен — см. hub_handle_port_connect())
@@ -3583,6 +4098,14 @@ static void hub_handle_port_disconnect(seL4_CPtr console_ep, int hub_idx, uint8_
     if (g_usb_devices[idx].kbd) {
         unmount_usb_storage(console_ep, idx);
         sys_puts(console_ep, "[USB]   Клавиатура за хабом отключена.\n");
+        return;
+    }
+    // За этим устройством может висеть ещё ветка (хаб за хабом) — её
+    // надо снять ДО него, см. release_children_of().
+    release_children_of(console_ep, idx);
+    if (g_usb_devices[idx].found.device_class == USB_CLASS_HUB) {
+        sys_puts(console_ep, "[USB]   Обнаружено отключение хаба за хабом.\n");
+        unmount_usb_storage(console_ep, idx);
         return;
     }
     char old_name[32];
@@ -3599,22 +4122,42 @@ static void hub_handle_port_disconnect(seL4_CPtr console_ep, int hub_idx, uint8_
 // Команды xHCI синхронные, поэтому не во время асинхронного подключения
 // за хабом: пока его стейт-машина ждёт свою control-передачу, чужое
 // ожидание команды вычитало бы её событие.
+// Определена ниже (рядом с kbd_set_leds) — нужна здесь по порядку вызова.
+static void kbd_leds_flush(seL4_CPtr console_ep);
+
 static void usb_int_recover_tick(seL4_CPtr console_ep) {
+    // Заявка от async_ctrl_tick() — ПЕРВЫМ делом и НЕ под общим гейтом
+    // "стейт-машина простаивает" ниже: как раз она её и оставила, и как
+    // раз она ждёт, пока EP0 вылечат, чтобы повторить попытку. Здесь
+    // блокироваться уже можно — мы вне дренажа событий и вне прерывания.
+    if (ep0_recover_pending()) {
+        uint8_t slot = g_ep0_recover_slot;
+        TrbRing *ring = g_ep0_recover_ring;
+        g_ep0_recover_slot = 0;
+        g_ep0_recover_ring = nullptr;
+        recover_bulk_endpoint(console_ep, slot, 1 /* DCI=1, EP0 */, *ring, 0);
+    }
     if (g_hub_conn_state != HubConnSt::IDLE) return;
+    kbd_leds_flush(console_ep); // индикаторы замков, см. kbd_set_leds
     uint64_t now = read_cntvct();
     for (int idx = 0; idx < USB_MAX_DEVICES; idx++) {
         UsbDeviceSlot &dev = g_usb_devices[idx];
         if (!dev.in_use) continue;
         if (dev.kbd && dev.kbd_dci != 0 && dev.kbd_recover_at != 0 && now >= dev.kbd_recover_at) {
             dev.kbd_recover_at = 0;
-            sys_puthex32(console_ep, "[USB] клавиатура: ошибка отчёта, восстанавливаю эндпоинт, код ", dev.kbd_err_cc);
+            // Печатаем только первые попытки: редкие фоновые повторы не
+            // должны заливать консоль (см. KBD_RECOVER_SLOW_MS).
+            if (dev.kbd_errors <= KBD_MAX_RECOVERIES)
+                sys_puthex32(console_ep, "[USB] клавиатура: ошибка отчёта, восстанавливаю EP, код ", dev.kbd_err_cc);
             recover_bulk_endpoint(console_ep, dev.slot_id, dev.kbd_dci, dev.bulkin_ring, 0);
             kbd_enqueue_listen(idx);
         }
         if (dev.found.device_class == USB_CLASS_HUB && dev.hub_int_dci != 0
             && dev.hub_recover_at != 0 && now >= dev.hub_recover_at) {
             dev.hub_recover_at = 0;
-            sys_puthex32(console_ep, "[USB] хаб: ошибка interrupt-передачи, восстанавливаю эндпоинт, код ", dev.hub_int_err_cc);
+            // Как и у клавиатуры: редкие фоновые повторы молчат.
+            if (dev.hub_int_errors <= KBD_MAX_RECOVERIES)
+                sys_puthex32(console_ep, "[USB] хаб: ошибка interrupt-передачи, восстанавливаю EP, код ", dev.hub_int_err_cc);
             recover_bulk_endpoint(console_ep, dev.slot_id, dev.hub_int_dci, dev.bulkin_ring, 0);
             hub_enqueue_interrupt_listen(idx);
         }
@@ -3749,12 +4292,13 @@ static void poll_hub_interrupts(seL4_CPtr console_ep) {
             dev.kbd_repeat_key = 0;  // не "нажимать" зажатую клавишу, пока опрос стоит
             dev.kbd_err_cc = cc;
             dev.kbd_errors++;
-            if (dev.kbd_errors <= KBD_MAX_RECOVERIES) {
-                dev.kbd_recover_at = read_cntvct() + (uint64_t)KBD_RECOVER_DELAY_MS * g_cntfrq / 1000;
-                if (dev.kbd_recover_at == 0) dev.kbd_recover_at = 1;
-            } else {
-                sys_puthex32(console_ep, "[USB] клавиатура: ошибки подряд — опрос остановлен до переподключения, код ", cc);
+            if (dev.kbd_errors == KBD_MAX_RECOVERIES + 1) {
+                sys_puthex32(console_ep, "[USB] клавиатура: ошибки подряд, перехожу на редкие, код ", cc);
             }
+            uint32_t delay_ms = (dev.kbd_errors <= KBD_MAX_RECOVERIES) ? KBD_RECOVER_DELAY_MS : KBD_RECOVER_SLOW_MS;
+            dev.kbd_recover_at = read_cntvct() + (uint64_t)delay_ms * g_cntfrq / 1000;
+            if (dev.kbd_recover_at == 0) dev.kbd_recover_at = 1;
+            if (dev.kbd_errors > 200) dev.kbd_errors = KBD_MAX_RECOVERIES + 1; // счётчик не должен переполниться
         }
     }
     for (int idx = 0; idx < USB_MAX_DEVICES; idx++) {
@@ -3767,17 +4311,30 @@ static void poll_hub_interrupts(seL4_CPtr console_ep) {
             // переводит эндпоинт в Halted, и TRB на нём не исполняется —
             // хаб замолкал навсегда, а вместе с ним горячее подключение
             // за ним. Та же схема, что у клавиатуры: восстановление через
-            // паузу (за неё успевает прийти отключение самого хаба) и с
-            // пределом попыток подряд — см. usb_int_recover_tick().
+            // паузу (за неё успевает прийти отключение самого хаба) — см.
+            // usb_int_recover_tick().
+            //
+            // issuse.txt №15 — СДАВАТЬСЯ СОВСЕМ НЕЛЬЗЯ. Раньше после
+            // KBD_MAX_RECOVERIES попыток hub_recover_at не выставлялся, и
+            // usb_int_recover_tick больше никогда не перевооружал этот
+            // эндпоинт: горячее подключение на этом хабе выключалось до
+            // ручного usbreset, с одной строкой в лог. Теперь ровно та же
+            // политика, что у клавиатуры (решение пользователя от
+            // 2026-09-11): несколько быстрых попыток, дальше редкие, но
+            // ВЕЧНО. Цена редкой попытки — две команды контроллеру раз в
+            // 2 секунды; цена отказа — мёртвый хот-плаг до перезагрузки.
             dev.hub_int_pending_trb = 0;
             dev.hub_int_err_cc = cc;
             dev.hub_int_errors++;
-            if (dev.hub_int_errors <= KBD_MAX_RECOVERIES) {
-                dev.hub_recover_at = read_cntvct() + (uint64_t)KBD_RECOVER_DELAY_MS * g_cntfrq / 1000;
-                if (dev.hub_recover_at == 0) dev.hub_recover_at = 1;
-            } else {
-                sys_puthex32(console_ep, "[USB] хаб: ошибки interrupt-передачи подряд — опрос хаба остановлен, код ", cc);
+            if (dev.hub_int_errors == KBD_MAX_RECOVERIES + 1) {
+                sys_puthex32(console_ep, "[USB] хаб: ошибки подряд, перехожу на редкие попытки, код ", cc);
             }
+            uint32_t hub_delay_ms = (dev.hub_int_errors <= KBD_MAX_RECOVERIES) ? KBD_RECOVER_DELAY_MS : KBD_RECOVER_SLOW_MS;
+            dev.hub_recover_at = read_cntvct() + (uint64_t)hub_delay_ms * g_cntfrq / 1000;
+            if (dev.hub_recover_at == 0) dev.hub_recover_at = 1;
+            // Счётчик uint8_t — не даём ему завернуться через 255 обратно
+            // в "быстрые попытки" (та же защита, что у клавиатуры).
+            if (dev.hub_int_errors > 200) dev.hub_int_errors = KBD_MAX_RECOVERIES + 1;
             continue;
         }
         dev.hub_int_errors = 0;
@@ -3803,24 +4360,85 @@ static void poll_hub_interrupts(seL4_CPtr console_ep) {
             hub_enqueue_interrupt_listen(idx);
             continue;
         }
+        // Пока асинхронная последовательность подключения работает с ЭТИМ
+        // хабом, не лезем к нему сами. Иначе два независимых пользователя
+        // пишут TRB в ОДНО кольцо EP0 хаба: наш синхронный GET_PORT_STATUS
+        // встаёт за её незавершённым запросом, по таймауту делает Reset
+        // Endpoint + Set TR Dequeue и выбрасывает её TRB — она таймаутит
+        // ("SET_PORT_FEATURE(RESET) не удался"), а контроллер получает
+        // брошенные на полпути передачи. Ничего при этом не теряется: биты
+        // изменения в хабе держатся, пока их не снимут, и он повторит тот
+        // же отчёт на следующем опросе, когда мы освободимся.
+        if (g_hub_conn_state != HubConnSt::IDLE && g_hub_conn_idx == idx) {
+            hub_enqueue_interrupt_listen(idx);
+            continue;
+        }
         for (uint8_t hp = 1; hp <= dev.hub_num_ports; hp++) {
             uint32_t byte_idx = (uint32_t)hp / 8, bit_idx = (uint32_t)hp % 8;
             if (byte_idx >= mps) break; // защита от битой/усечённой карты
             if (byte_idx >= actual_bytes) break; // за пределами реально пришедших байт
             if (!((bitmap[byte_idx] >> bit_idx) & 1u)) continue; // этот порт не менялся
             uint16_t status = 0, change = 0;
+            driver_state_step(USB_STEP_HUB_PORT_STATUS); // пошаговый watchdog, см. common.h/UsbStep
             if (!hub_get_port_status(console_ep, idx, dev.slot_id, hp, status, change)) {
                 sys_puthex32(console_ep, "[USB]   ОШИБКА (хаб): GET_PORT_STATUS порта ", hp);
                 continue;
             }
             if (LOG_USB) sys_puthex32(console_ep, "[USB]   DIAG живой wPortStatus порта = ", status);
             if (LOG_USB) sys_puthex32(console_ep, "[USB]   DIAG живой wPortChange порта = ", change);
+            // Подключение, а стейт-машина занята другим портом: НИЧЕГО не
+            // сбрасываем и уходим. Раньше C_PORT_CONNECTION снимался ДО
+            // вызова hub_conn_async_start(), а та при занятости молча
+            // выходила — бит уже снят, хаб о подключении больше не
+            // напомнит, и устройство не появлялось до физического
+            // переподключения. Теперь бит остаётся, отчёт повторится.
+            if ((change & USB_PORT_STAT_CONNECTION) && (status & USB_PORT_STAT_CONNECTION)
+                && hub_conn_busy()) {
+                continue;
+            }
             hub_clear_port_feature(console_ep, idx, dev.slot_id, hp, USB_PORT_FEAT_C_PORT_CONNECTION);
             // issuse.txt №15 — см. комментарий у USB_PORT_FEAT_C_PORT_LINK_STATE:
             // без этого хаб бесконечно репортит один и тот же C_PORT_LINK_STATE
             // (например, после отключения SS-устройства) на каждом опросе.
             if (change & USB_PORT_STAT_C_LINK_STATE) {
                 hub_clear_port_feature(console_ep, idx, dev.slot_id, hp, USB_PORT_FEAT_C_PORT_LINK_STATE);
+            }
+            // issuse.txt №27 — ПРИЧИНА ОТКАЗА "холодная загрузка + за хабом",
+            // найдена на железе 2026-11-08 по живому логу с LOG_USB.
+            //
+            // ЧТО ВИДНО В ЛОГЕ: порт исправен (wPortStatus = 0x0203 —
+            // подключён, включён, PLS = 0), а wPortChange = 0x0030, то есть
+            // взведены C_PORT_RESET (бит4) и C_BH_PORT_RESET (бит5). Хаб
+            // из-за них рапортует этот порт в своей битовой карте БЕСКОНЕЧНО
+            // (один и тот же DIAG каждые ~42 мс), драйвер крутит control-
+            // запросы без остановки, и рано или поздно один из них не
+            // возвращается — шина встаёт, а за ней и вся плата.
+            //
+            // ОТКУДА ЗАЩЁЛКИ. Их оставляет U-BOOT: он сам перечисляет
+            // накопитель за хабом на холодной загрузке ("1 Storage Device(s)
+            // found"), а значит сбрасывает порт. К моменту старта нашего
+            // драйвера оба бита уже взведены. Наш SS-путь при PLS = 0
+            // (линк натренировался сам, сброс не нужен) снимал ТОЛЬКО
+            // C_PORT_CONNECTION — и обе защёлки оставались навсегда.
+            // Поэтому отказ бьёт ТОЛЬКО по холодной загрузке: при горячем
+            // подключении никакого предшествующего сброса нет, защёлкивается
+            // один бит подключения, он снимается, и цикла не возникает.
+            // A/B на железе: корневой порт холодно и горячо — работает,
+            // за хабом горячо — работает, за хабом холодно — отказ.
+            //
+            // ПОЧЕМУ ГЕЙТ ПО IDLE. Комментарий ниже верно говорит, что
+            // C_PORT_RESET ждёт асинхронная последовательность подключения
+            // (NONSS/SS_CLEAR_C_RESET) и снимать его из опроса нельзя —
+            // украли бы у неё признак конца сброса. Но это верно ТОЛЬКО
+            // пока последовательность идёт. Если её нет, защёлка не
+            // принадлежит никому, и снять её больше некому.
+            if (g_hub_conn_state == HubConnSt::IDLE) {
+                if (change & USB_PORT_STAT_C_RESET) {
+                    hub_clear_port_feature(console_ep, idx, dev.slot_id, hp, USB_PORT_FEAT_C_PORT_RESET);
+                }
+                if (change & USB_PORT_STAT_C_BH_RESET) {
+                    hub_clear_port_feature(console_ep, idx, dev.slot_id, hp, USB_PORT_FEAT_C_BH_PORT_RESET);
+                }
             }
             // Остальные биты изменения — ровно как hub_event() в Linux: иначе
             // хаб репортит порт на каждом опросе бесконечно. C_PORT_RESET
@@ -3854,7 +4472,7 @@ static void poll_hub_interrupts(seL4_CPtr console_ep) {
                 hub_clear_port_feature(console_ep, idx, dev.slot_id, hp, USB_PORT_FEAT_C_PORT_CONFIG_ERROR);
             }
             if (reenum_disabled_port) {
-                sys_puthex32(console_ep, "[USB] Хаб выключил порт при живом подключении (babble/помеха?) — переподключаю устройство, порт = ", hp);
+                sys_puthex32(console_ep, "[USB] Хаб выключил порт, переподключаю, порт = ", hp);
                 hub_handle_port_disconnect(console_ep, idx, hp);
                 hub_conn_async_start(console_ep, idx, hp);
                 continue;
@@ -3873,6 +4491,31 @@ static void poll_hub_interrupts(seL4_CPtr console_ep) {
             if (change & USB_PORT_STAT_CONNECTION) {
                 if (status & USB_PORT_STAT_CONNECTION) {
                     if (LOG_USB) sys_puthex32(console_ep, "[USB] Хаб: обнаружено подключение (опрос interrupt-эндпоинта), порт = ", hp);
+                    // issuse.txt №45 — ПЕРЕД перечислением снять то, что на
+                    // этом порту уже числится.
+                    //
+                    // C_PORT_CONNECTION — это ЗАЩЁЛКА "состояние подключения
+                    // менялось", а не "подключено сейчас". Если устройство
+                    // успело уйти и вернуться между двумя опросами (а это
+                    // ровно то, что делает hotplugtest, снимая питание с
+                    // порта на 800 мс), хаб защёлкивает бит ОДИН раз, и
+                    // PORT_CONNECTION при чтении уже снова 1. Мы попадали в
+                    // ветку "подключение" и выделяли НОВЫЙ слот, не
+                    // освободив прежний: тот оставался in_use с тем же
+                    // именем тома, df показывал том дважды и трижды, а VFS
+                    // разрешал имя в ПЕРВЫЙ подходящий слот — то есть в
+                    // мёртвый, и чтение падало с USB Transaction Error при
+                    // живых (Running) трубах.
+                    //
+                    // Эталон (hub_event в Linux) поступает так же: смена
+                    // подключения при уже существующем udev — это сначала
+                    // отключение, потом новое подключение. Для КОРНЕВЫХ
+                    // портов это у нас уже сделано (handle_port_status_change),
+                    // а для портов хаба симметричной проверки не было.
+                    if (find_device_behind_hub(idx, hp) >= 0) {
+                        sys_puthex32(console_ep, "[USB] Хаб: порт сменил подключение при живом устройстве — снимаю старое, порт = ", hp);
+                        hub_handle_port_disconnect(console_ep, idx, hp);
+                    }
                     // issuse.txt №15 — асинхронный, тик-возобновляемый путь
                     // (см. hub_conn_async_start()/hub_conn_async_tick() выше)
                     // вместо синхронного hub_handle_port_connect(), который
@@ -3962,7 +4605,33 @@ static bool step10_configure_endpoints(seL4_CPtr console_ep, int idx, uint8_t sl
         write_ctx_dword(inputctx(), ctx_index, 3, (uint32_t)(trring_dev_base >> 32));
         write_ctx_dword(inputctx(), ctx_index, 4, mps); // Average TRB Length
     };
-    write_bulk_ep(out_dci, 2 /*Bulk Out*/, dev.bulk_eps.bulk_out_mps, dev.bulk_eps.bulk_out_max_burst, dev.bulkout_ring.dev_base);
+    // Ошибка VL805 (ядро Raspberry Pi, XHCI_VLI_SS_BULK_OUT_BUG, включена
+    // для этого контроллера всегда): пачки (burst) на трубе Bulk OUT к
+    // SuperSpeed-накопителю, который сидит ЗА ХАБОМ, ломают передачу.
+    // Эталон в этом случае просто обнуляет MaxBurst у ВСЕХ OUT-труб
+    // накопителя. Живой отказ 2026-09-12: запись на Netac (SuperSpeed,
+    // Bulk-Only, за хабом) не проходила вовсе — "bulk-передача не
+    // завершилась за 1с" на первой же итерации.
+    // link_speed == 4 — SuperSpeed: эталон ставит этот обход только для
+    // него. Раньше условие было просто "за хабом" — шире эталона. Вреда
+    // это не приносило (у HS/FS MaxBurst и так обязан быть нулём), но
+    // условие должно совпадать с источником, иначе через год непонятно,
+    // где обход, а где наша самодеятельность.
+    uint8_t out_burst = (dev.behind_hub && dev.link_speed == 4) ? 0 : dev.bulk_eps.bulk_out_max_burst;
+    // issuse.txt №57 — печатается ВСЕГДА, не под LOG_USB (тот же приём, что
+    // у диагностики скорости в step8). Причина: 2026-11-08 после горячего
+    // возврата хаба SS-накопитель перечислился как High Speed (PSIV=3), но
+    // с SUPERSPEED'овым набором дескрипторов (bulk MPS 1024 и Endpoint
+    // Companion), и плата встала ровно на этой команде. Фактический MPS,
+    // уехавший в контекст, в логе отсутствовал — и гипотезу "в контекст
+    // ушло 1024 при HS-линке, а xHCI допускает максимум 512" подтвердить
+    // было нечем. Теперь есть чем: эти три значения решают вопрос за один
+    // прогон. Валидации MPS по скорости в драйвере НЕТ НИГДЕ — если
+    // гипотеза верна, кламп ставить здесь же.
+    sys_puthex32(console_ep, "[USB]   DIAG bulk MPS OUT = ", dev.bulk_eps.bulk_out_mps);
+    sys_puthex32(console_ep, "[USB]   DIAG bulk MPS IN = ", dev.bulk_eps.bulk_in_mps);
+    sys_puthex32(console_ep, "[USB]   DIAG link_speed (4=SS, 3=HS, 1=FS) = ", dev.link_speed);
+    write_bulk_ep(out_dci, 2 /*Bulk Out*/, dev.bulk_eps.bulk_out_mps, out_burst, dev.bulkout_ring.dev_base);
     write_bulk_ep(in_dci, 6 /*Bulk In*/, dev.bulk_eps.bulk_in_mps, dev.bulk_eps.bulk_in_max_burst, dev.bulkin_ring.dev_base);
 
     uint64_t cmd_paddr = enqueue_command_trb(to_dev_addr(g_inputctx_paddr), 0,
@@ -4003,6 +4672,70 @@ static bool step11_set_configuration(seL4_CPtr console_ep, int idx, uint8_t slot
 // в Halted (xHCI 4.10.2.1), и следующий control-запрос на нём просто не
 // исполнился бы — поэтому при любом отказе эндпоинт сразу восстанавливаем,
 // тихо и без повтора.
+// Индикаторы клавиатуры (CapsLock/NumLock/ScrollLock). HID требует для
+// этого SET_REPORT — control-запрос класса С ДАННЫМИ (один байт битовой
+// маски), а такого пути в драйвере не было вовсе: все control-OUT здесь
+// были без данных. Отсюда и пункт issuse.txt №8 "индикаторы не горят".
+//
+// Структура ровно как у ep0_control_in_once, но Data Stage развёрнут в
+// другую сторону: TRT=2 (OUT Data Stage), DIR=0 у данных и DIR=1 у
+// статуса (он всегда противоположен данным, xHCI 6.4.1.2.2). Данные
+// кладём в тот же ctrl-буфер устройства, что и все остальные
+// control-запросы, — отдельный не нужен, одновременных запросов на EP0 у
+// нас не бывает по построению.
+//
+// Возвращает false молча: не горящий индикатор — не причина ругаться в
+// консоль, но эндпоинт после отказа обязан быть вылечен, иначе следующий
+// запрос встанет за брошенными TRB.
+static bool kbd_set_leds(seL4_CPtr console_ep, int idx, uint8_t slot_id) {
+    UsbDeviceSlot &dev = g_usb_devices[idx];
+    if (dev.kbd_dci == 0 || slot_id == 0) return false;
+    volatile uint8_t *buf = ctrlbuf_vaddr(idx);
+    buf[0] = (uint8_t)(dev.kbd_locks & (KBD_LOCK_NUM | KBD_LOCK_CAPS | KBD_LOCK_SCROLL));
+
+    StepScope step_guard;
+    // bmRequestType=0x21 (Host->Device|Class|Interface), bRequest=0x09
+    // (SET_REPORT), wValue=(тип 0x02 Output << 8)|ID 0, wIndex=интерфейс,
+    // wLength=1.
+    uint64_t setup = 0x21ull | (0x09ull << 8) | ((uint64_t)0x0200u << 16)
+                    | ((uint64_t)dev.kbd_if << 32) | (1ull << 48);
+    ring_enqueue_trb(dev.ep0_ring, setup, 8u,
+                      trb_type(TRB_TYPE_SETUP_STAGE) | (1u << 6) /*IDT*/ | (2u << 16) /*TRT=OUT Data Stage*/);
+    uint64_t data_trb_addr = ring_enqueue_trb(dev.ep0_ring, to_dev_addr(dev.ctrl_buf_paddr), 1u,
+                      trb_type(TRB_TYPE_DATA_STAGE) | (0u << 16) /*DIR=OUT*/ | TRB_IOC);
+    uint64_t status_trb_addr = ring_enqueue_trb(dev.ep0_ring, 0, 0,
+                      trb_type(TRB_TYPE_STATUS_STAGE) | (1u << 16) /*DIR=IN — противоположно данным*/ | TRB_IOC);
+    uas_evt_cache_drop(data_trb_addr);
+    uas_evt_cache_drop(status_trb_addr);
+    driver_state_step(USB_STEP_EP0_DOORBELL);
+    ring_endpoint_doorbell(slot_id, 1 /* DCI=1 — EP0 */);
+    driver_state_step(USB_STEP_EP0_WAIT);
+
+    uint8_t cc = 0; uint32_t residual = 0;
+    if (!wait_transfer_completion(console_ep, data_trb_addr, 500, cc, residual) || (cc != 1 && cc != 13)) {
+        recover_bulk_endpoint(console_ep, slot_id, 1, dev.ep0_ring);
+        return false;
+    }
+    if (!wait_transfer_completion(console_ep, status_trb_addr, 500, cc, residual) || cc != 1) {
+        recover_bulk_endpoint(console_ep, slot_id, 1, dev.ep0_ring);
+        return false;
+    }
+    return true;
+}
+
+// Отправить индикаторы тем клавиатурам, у которых состояние замков
+// изменилось. Зовётся из usb_int_recover_tick() — то есть в той же
+// точке тика, где уже разрешены синхронные обращения к контроллеру
+// (стейт-машина подключения простаивает, мы вне дренажа событий).
+static void kbd_leds_flush(seL4_CPtr console_ep) {
+    for (int idx = 0; idx < USB_MAX_DEVICES; idx++) {
+        UsbDeviceSlot &dev = g_usb_devices[idx];
+        if (!dev.in_use || !dev.kbd || !dev.kbd_leds_dirty) continue;
+        dev.kbd_leds_dirty = false; // одна попытка на изменение: мигать нечем, если не вышло
+        kbd_set_leds(console_ep, idx, dev.slot_id);
+    }
+}
+
 static bool kbd_optional_request(seL4_CPtr console_ep, int idx, uint8_t slot_id, uint8_t bRequest) {
     UsbDeviceSlot &dev = g_usb_devices[idx];
     uint64_t setup = 0x21ull /*Host-to-Device|Class|Interface*/ | ((uint64_t)bRequest << 8)
@@ -4011,6 +4744,7 @@ static bool kbd_optional_request(seL4_CPtr console_ep, int idx, uint8_t slot_id,
                       trb_type(TRB_TYPE_SETUP_STAGE) | (1u << 6) /*IDT*/ | (0u << 16) /*TRT=No Data Stage*/);
     uint64_t status_trb_addr = ring_enqueue_trb(dev.ep0_ring, 0, 0,
                       trb_type(TRB_TYPE_STATUS_STAGE) | (1u << 16) /*DIR=IN*/ | TRB_IOC);
+    uas_evt_cache_drop(status_trb_addr); // как во всех прочих постановках, см. uas_evt_cache_drop
     ring_endpoint_doorbell(slot_id, 1 /* DCI=1 — EP0 */);
     uint8_t cc = 0;
     uint32_t residual = 0;
@@ -4034,6 +4768,14 @@ static bool step_kbd_configure(seL4_CPtr console_ep, int idx, uint8_t slot_id, i
     // дала бы 64 мс опроса вместо 8, а boot-отчёт — это состояние, а не
     // событие: клавиша, нажатая и отпущенная между опросами, терялась бы.
     uint32_t interval_field = xhci_int_interval_field(dev.kbd_ep_interval, port_speed);
+    // Клавиатуры просят опрос раз в 8 мс и чаще. Каждый такой опрос за
+    // встроенным хабом — это пара split-транзакций через его TT, то есть
+    // постоянная периодическая нагрузка на планировщик контроллера. Живая
+    // находка 2026-09-12: именно она в паре с SuperSpeed-обменом за хабом
+    // кладёт VL805. Ограничиваем снизу 16 мс (поле 7 = 2^7 * 125 мкс):
+    // вдвое меньше split-транзакций, а на наборе это незаметно — автоповтор
+    // и так идёт раз в 40 мс.
+    if ((port_speed == 1 || port_speed == 2) && dev.behind_hub && interval_field < 7) interval_field = 7;
     uint16_t mps = dev.kbd_ep_mps ? dev.kbd_ep_mps : 8;
 
     // Input Context — как у хаба (step_hub_configure_slot), только без бита
@@ -4791,10 +5533,17 @@ static bool step_uas_setup(seL4_CPtr console_ep, int idx, uint8_t slot_id, int p
         sa_in     = build_stream_array(UAS_STREAM_ARRAY_DATA_IN_OFF,  dev.bulkin_ring.dev_base);
         sa_status = build_stream_array(UAS_STREAM_ARRAY_STATUS_OFF,   dev.uas_status_ring.dev_base);
     }
-    write_bulk_ep(out_dci,    2 /*Bulk Out*/, u.out_mps,    u.out_burst,    dev.bulkout_ring.dev_base,    sa_out);
+    // Та же ошибка VL805, что в step10_configure_endpoints: у накопителя за
+    // хабом обнуляем MaxBurst на ВСЕХ трубах OUT (данные и команды).
+    // Условие то же, что в step10_configure_endpoints: за хабом И
+    // SuperSpeed (link_speed == 4), как в эталоне.
+    bool vli_out_bug = dev.behind_hub && dev.link_speed == 4;
+    uint8_t uas_out_burst = vli_out_bug ? 0 : u.out_burst;
+    uint8_t uas_cmd_burst = vli_out_bug ? 0 : u.cmd_burst;
+    write_bulk_ep(out_dci,    2 /*Bulk Out*/, u.out_mps,    uas_out_burst, dev.bulkout_ring.dev_base,    sa_out);
     write_bulk_ep(in_dci,     6 /*Bulk In*/,  u.in_mps,     u.in_burst,     dev.bulkin_ring.dev_base,     sa_in);
     // Труба КОМАНД потоков не объявляет — всегда обычный эндпоинт.
-    write_bulk_ep(cmd_dci,    2 /*Bulk Out*/, u.cmd_mps,    u.cmd_burst,    dev.uas_cmd_ring.dev_base,    0);
+    write_bulk_ep(cmd_dci,    2 /*Bulk Out*/, u.cmd_mps,    uas_cmd_burst, dev.uas_cmd_ring.dev_base,    0);
     write_bulk_ep(status_dci, 6 /*Bulk In*/,  u.status_mps, u.status_burst, dev.uas_status_ring.dev_base, sa_status);
 
     uint64_t cmd_paddr = enqueue_command_trb(to_dev_addr(g_inputctx_paddr), 0,
@@ -5242,6 +5991,7 @@ static bool hardware_usb_rw_generic_read(int idx, uint32_t sector, uint32_t coun
 }
 static bool hardware_usb_rw_generic_read_inner(int idx, uint32_t sector, uint32_t count, void* buffer) {
     g_scsi_reads++; g_scsi_read_bytes += (uint64_t)count * 512u; if (count > g_scsi_rmax) g_scsi_rmax = count;
+    driver_state_io_tick(); // DVFS: идёт реальный обмен с носителем (issuse.txt №59)
     g_scsi_cur_is_read = true; g_scsi_cur_bytes = count * 512u;
     if (g_exfat_io_tag < EXFAT_IO_TAG_MAX) { g_tag_cmds[g_exfat_io_tag]++; g_tag_bytes[g_exfat_io_tag] += (uint64_t)count * 512u; }
     driver_state_step(USB_STEP_READ_SECTORS); // пошаговый watchdog, см. common.h/UsbStep
@@ -5315,6 +6065,7 @@ static bool hardware_usb_rw_generic_write(int idx, uint32_t sector, uint32_t cou
 }
 static bool hardware_usb_rw_generic_write_inner(int idx, uint32_t sector, uint32_t count, const void* buffer) {
     g_scsi_writes++; g_scsi_write_bytes += (uint64_t)count * 512u; if (count > g_scsi_wmax) g_scsi_wmax = count;
+    driver_state_io_tick(); // DVFS: идёт реальный обмен с носителем (issuse.txt №59)
     g_scsi_cur_is_read = false; g_scsi_cur_bytes = count * 512u;
     if (g_exfat_io_tag < EXFAT_IO_TAG_MAX) { g_tag_cmds[g_exfat_io_tag]++; g_tag_bytes[g_exfat_io_tag] += (uint64_t)count * 512u; }
     if (!RPI4_USB_ALLOW_WRITE) return false;
@@ -5609,10 +6360,30 @@ static bool xhci_controller_init(seL4_CPtr console_ep, uint32_t &max_ports) {
         uint32_t id = *(volatile uint32_t*)(PLAT_PCIE_CFG_DATA_USB_VADDR + 0x00);
         uint32_t fw = *(volatile uint32_t*)(PLAT_PCIE_CFG_DATA_USB_VADDR + 0x50);
         if (id == 0x34831106u) { // Device 0x3483, Vendor 0x1106 (VIA)
-            g_vl805_hub_tt_quirk = (fw < VL805_FW_VER_0138C0);
-            sys_puthex32(console_ep, g_vl805_hub_tt_quirk
-                ? "[USB] VL805: прошивка старше 0x0138C0 — включаю обход ошибки TT встроенного хаба, версия = "
-                : "[USB] VL805: версия прошивки = ", fw);
+            // Обход включаем ВСЕГДА, а не только на прошивке старше
+            // 0x0138C0, как в эталоне: стоит он меньше 200 мкс на
+            // постановку запроса устройству, которое и так опрашивается
+            // раз в 16 мс, а выключать единственную известную меру против
+            // ошибок TT у этого контроллера смысла нет.
+            //
+            // ЧЕГО ЭТОТ ФЛАГ НЕ ДЕЛАЕТ (проверено разбором кода
+            // 2026-09-12, чтобы не приписывать ему чужую заслугу):
+            // сам обход применяется только к устройству на хабе ПЕРВОГО
+            // яруса — см. vl805_hub_tt_quirk_wait(), условие hub_tier == 1,
+            // оно повторяет эталонное route & 0xffff0 == 0. На RPi4 весь
+            // USB2 идёт через встроенный хаб VIA (он и есть ярус 0),
+            // значит ярус 1 — это устройство в порту самой платы, а
+            // устройство во ВНЕШНЕМ хабе уже ярус 2, и обход к нему не
+            // применяется. Зависание "SuperSpeed-накопитель за хабом плюс
+            // Full Speed клавиатура" (issuse.txt №9) убрал НЕ этот флаг, а
+            // ограничение опроса клавиатуры 16 мс в step_kbd_configure().
+            g_vl805_hub_tt_quirk = true;
+            // Подписи короткие не просто так: строка длиннее
+            // USB_PUTS_MAX_CHUNK уезжает в консоль двумя сообщениями и
+            // может перемешаться с чужой — см. sys_puts.
+            sys_puthex32(console_ep, (fw < VL805_FW_VER_0138C0)
+                ? "[USB] VL805: прошивка старая, обход TT включён, версия = "
+                : "[USB] VL805: обход TT включён, версия прошивки = ", fw);
         } else {
             sys_puthex32(console_ep, "[USB] VL805: конфиг-окно указывает не на VL805, Vendor/Device = ", id);
         }
@@ -5622,7 +6393,7 @@ static bool xhci_controller_init(seL4_CPtr console_ep, uint32_t &max_ports) {
 
     g_op_base = g_xhci_base + caplen;
     if ((caplen % 8) != 0) {
-        sys_puthex32(console_ep, "[USB] ПРЕДУПРЕЖДЕНИЕ: CAPLENGTH не кратен 8 — 64-битные регистры операционного блока могут быть невыровнены: ", caplen);
+        sys_puthex32(console_ep, "[USB] ВНИМАНИЕ: CAPLENGTH не кратен 8, регистры не выровнены: ", caplen);
     }
     uint32_t dboff = *reg32(g_xhci_base, XHCI_DBOFF) & ~0x3u;
     uint32_t rtsoff = *reg32(g_xhci_base, XHCI_RTSOFF) & ~0x1Fu;
@@ -5736,7 +6507,12 @@ static void continue_enumeration_after_address(seL4_CPtr console_ep, int idx, ui
     g_usb_devices[idx].kbd_dci = 0;
     g_usb_devices[idx].kbd_pending_trb = 0;
     g_usb_devices[idx].kbd_repeat_key = 0;
-    g_usb_devices[idx].kbd_locks = 0;
+    // NumLock включён — так клавиатура ведёт себя после подачи питания, и
+    // так цифровой блок даёт цифры (прежнее поведение драйвера). Это не
+    // предположение о железе: состояние тут же отправляется на индикаторы
+    // (kbd_leds_dirty ниже), то есть наше становится истинным.
+    g_usb_devices[idx].kbd_locks = KBD_LOCK_NUM;
+    g_usb_devices[idx].kbd_leds_dirty = true;
     g_usb_devices[idx].kbd_errors = 0;
     g_usb_devices[idx].kbd_recover_at = 0;
     g_usb_devices[idx].hub_int_errors = 0;
@@ -6113,6 +6889,32 @@ static void usb_slot_release_failed(seL4_CPtr console_ep, int idx, const char *r
 // секундного опроса PORTSC (poll_ports_for_hotplug). Раньше тела жили
 // только в опросе, а обработчик события перечислял и снимал устройство
 // молча и без каскада — дети отключённого хаба оставались висеть.
+// issuse.txt №39 — ЧТО ИМЕННО МЫ ПОДНЯЛИ, одной строкой, НА ЛЮБОМ ПУТИ.
+// Раньше этот разбор жил только в root_port_connected() (горячее
+// подключение), а run_bring_up() (ХОЛОДНАЯ ЗАГРУЗКА) и путь
+// восстановления порта вызывали try_enumerate_port() напрямую и не
+// печатали о результате ничего. Отсюда и наблюдение: том есть в df, а
+// сводки "[USB] /mnt/<том> ..." в логе нет вовсе — то есть при обычной
+// загрузке неизвестно, каким путём и с какими параметрами том поднялся.
+static void usb_report_enumerated(seL4_CPtr console_ep, int idx) {
+    if (idx < 0) return;
+    if (g_usb_devices[idx].found.device_class == USB_CLASS_HUB) {
+        // Хаб сам по себе не "смонтирован" в exFAT-смысле — отдельное
+        // honest-сообщение, не путать с томом.
+        sys_puthex32(console_ep, "[USB]   Хаб подключён и опрошен, портов = ", g_usb_devices[idx].hub_num_ports);
+    } else if (g_usb_devices[idx].kbd) {
+        // Клавиатура: сообщение уже напечатал step_kbd_configure().
+    } else if (!g_usb_devices[idx].storage_mounted) {
+        // НАЙДЕНО НА ЖИВОМ ЖЕЛЕЗЕ — try_enumerate_port() проверяет только
+        // успех USB-перечисления (класс/bulk-эндпоинты), а НЕ факт
+        // монтирования exFAT: реальный NVMe-переходник перечислялся чисто,
+        // но exFAT не поднимался, а лог писал "смонтирована".
+        sys_puts(console_ep, "[USB]   Устройство перечислено, но exFAT не смонтировался (не exFAT / повреждён / не тот раздел).\n");
+    } else {
+        usb_print_device_summary(console_ep, idx);
+    }
+}
+
 static void root_port_connected(seL4_CPtr console_ep, uint32_t p) {
     sys_puthex32(console_ep, "[USB] Обнаружено подключение, порт = ", p);
     int idx = -1;
@@ -6157,20 +6959,10 @@ static void root_port_disconnected(seL4_CPtr console_ep, uint32_t p) {
             // отвечает), unmount_usb_storage() ДО хаба, иначе
             // find_device_behind_hub() их не найдёт (in_use
             // уже сброшен у самого хаба).
-            for (int c = 0; c < USB_MAX_DEVICES; c++) {
-                if (g_usb_devices[c].in_use && g_usb_devices[c].behind_hub && g_usb_devices[c].parent_hub_idx == idx) {
-                    if (g_usb_devices[c].kbd) {
-                        sys_puts(console_ep, "[USB]   Каскадное отключение: клавиатура\n");
-                    } else {
-                        char cname[32];
-                        my_strcpy(cname, g_usb_devices[c].volume_name);
-                        sys_puts(console_ep, "[USB]   Каскадное отключение: /mnt/");
-                        sys_puts(console_ep, cname);
-                        sys_puts(console_ep, "\n");
-                    }
-                    unmount_usb_storage(console_ep, c);
-                }
-            }
+            // Каскад — общей функцией, см. release_children_of(): тот же
+            // код нужен и при отключении на порту хаба, а три расходящиеся
+            // копии одного обхода дерева мы уже один раз получили.
+            release_children_of(console_ep, idx);
         } else if (g_usb_devices[idx].kbd) {
             sys_puts(console_ep, "[USB] Обнаружено отключение клавиатуры.\n");
         } else {
@@ -6222,9 +7014,15 @@ static void handle_port_status_change(seL4_CPtr console_ep, uint8_t port) {
     // всё за ним. Живой отказ 2026-09-11; до этого почти не проявлялся,
     // потому что прерывание xHCI фактически не доходило (IMAN.IP).
     if (!csc) return;
-    // Устройство на порту уже есть — подключение успели обработать
-    // (секундным опросом или энумерацией при загрузке); второй раз нельзя.
-    if (connected && find_device_by_port((int)port) >= 0) return;
+    if (connected && find_device_by_port((int)port) >= 0) {
+        // CSC при живом устройстве = его успели выдернуть и воткнуть между
+        // нашими проверками. Старый слот уже ни к чему не относится:
+        // снимаем его и перечисляем заново — так делает и hub_event() в
+        // Linux (connect change при существующем udev -> disconnect +
+        // новое подключение). Просто пропустить нельзя: слот остался бы
+        // навсегда занятым мёртвым устройством.
+        root_port_disconnected(console_ep, port);
+    }
 
     if (connected) root_port_connected(console_ep, port);
     else root_port_disconnected(console_ep, port);
@@ -6281,7 +7079,10 @@ static int run_bring_up(seL4_CPtr console_ep) {
         if (!(portsc & PORTSC_CCS)) continue;
         if (LOG_USB) sys_puthex32(console_ep, "[USB]   Пробую порт: ", p);
         int idx = -1;
-        if (try_enumerate_port(console_ep, (int)p, idx)) found_count++;
+        if (try_enumerate_port(console_ep, (int)p, idx)) {
+            found_count++;
+            usb_report_enumerated(console_ep, idx); // issuse.txt №39 — холодная загрузка молчала
+        }
     }
     if (found_count == 0) {
         // Milestone B1 (Фаза 15) — хабы больше не отбрасываются (см.
@@ -6473,6 +7274,7 @@ static void usb_service_reenum_requests(seL4_CPtr console_ep) {
             g_port_recovery_pending[port] = false;
             g_port_recovery_attempts[port] = 0;
             sys_puts(console_ep, "[USB]   Восстановление удалось, устройство снова доступно.\n");
+            usb_report_enumerated(console_ep, new_idx); // issuse.txt №39 — чем именно оно вернулось
             continue;
         }
         if (enumerated) {
@@ -6525,6 +7327,7 @@ static void poll_ports_for_hotplug(seL4_CPtr console_ep) {
 static inline void usb_vfs_reply(seL4_MessageInfo_t info) {
     seL4_Send(VFS_PENDING_REPLY_SLOT, info);
     seL4_CNode_Delete(SELF_CNODE_SLOT, VFS_PENDING_REPLY_SLOT, 8);
+    driver_state_reply_held(false); // слот снова пуст — спасать некого (см. common.h/DRIVER_STATE_WORD_REPLY_HELD)
 }
 
 // --- Главный цикл ---
@@ -6545,6 +7348,7 @@ static void usb_service_event_ring(seL4_CPtr console_ep, bool from_irq) {
     // дренажа ниже (иначе он бы их выбросил, см. issuse.txt №15).
     hub_conn_async_tick(console_ep);
     poll_hub_interrupts(console_ep);
+    driver_state_step(USB_STEP_EVT_DRAIN); // пошаговый watchdog, см. common.h/UsbStep
     Trb ev;
     int drained = 0;
     while (dequeue_event_trb(ev)) {
@@ -6570,6 +7374,14 @@ static void usb_service_event_ring(seL4_CPtr console_ep, bool from_irq) {
     // Port Status Change корневых портов — и собранные здесь, и отложенные
     // любым другим дренажем (note_port_status_change). Обработка сама может
     // вычитать новые — поэтому несколько кругов, но не бесконечно.
+    //
+    // ТОЛЬКО НЕ ИЗ ПРЕРЫВАНИЯ. handle_port_status_change() может снести
+    // слот и перечислить устройство заново — это секунды синхронной
+    // работы с ожиданиями по 500 мс. В обработчике прерывания такому
+    // места нет: маска никуда не денется, и heartbeat-тик (~20 мс)
+    // разберёт её тем же кодом. Цена — до одного тика задержки на
+    // подключение, выигрыш — прерывание снова стоит микросекунды.
+    if (from_irq) return;
     for (int round = 0; round < 4 && g_psc_pending_mask != 0; round++) {
         uint32_t m = g_psc_pending_mask;
         g_psc_pending_mask = 0;
@@ -6982,11 +7794,33 @@ int main(int argc, char *argv[]) {
             driver_state_step(USB_STEP_HUB_PORT_RESET);
             uint32_t off_ms = (seL4_MessageInfo_get_length(info) >= 2 && seL4_GetMR(1) != 0)
                               ? (uint32_t)seL4_GetMR(1) : 800u;
+            // issuse.txt №49/б — MR2 != 0: ТОЛЬКО РАЗВЕДКА, питание не
+            // трогать. Тест (hotplugtest) обязан знать ЗАРАНЕЕ, есть ли
+            // накопитель именно ЗА ХАБОМ: раньше он выяснял это по коду
+            // -1 уже посреди прогона и врал причиной ("предыдущий цикл
+            // его потерял"), хотя за хабом накопителя не было изначально.
+            bool probe_only = (seL4_MessageInfo_get_length(info) >= 3) && (seL4_GetMR(2) != 0);
             int target = -1;
+            int storage_total = 0, storage_behind_hub = 0;
+            for (int i = 0; i < USB_MAX_DEVICES; i++) {
+                UsbDeviceSlot &d = g_usb_devices[i];
+                if (!d.in_use || d.found.device_class == USB_CLASS_HUB) continue;
+                if (!d.storage_mounted) continue;
+                storage_total++;
+                if (d.behind_hub && d.parent_hub_idx >= 0) storage_behind_hub++;
+            }
             for (int i = 0; i < USB_MAX_DEVICES; i++) {
                 UsbDeviceSlot &d = g_usb_devices[i];
                 if (d.in_use && d.behind_hub && d.parent_hub_idx >= 0 &&
                     d.found.device_class != USB_CLASS_HUB) { target = i; break; }
+            }
+            if (probe_only) {
+                driver_state_step(USB_STEP_IDLE);
+                seL4_SetMR(0, (seL4_Word)(target >= 0 ? 0 : -1));
+                seL4_SetMR(1, (seL4_Word)storage_total);
+                seL4_SetMR(2, (seL4_Word)storage_behind_hub);
+                seL4_Reply(seL4_MessageInfo_new(0, 0, 0, 3));
+                continue;
             }
             seL4_Word cyc_status = (seL4_Word)-1, cyc_hub = 0, cyc_port = 0;
             if (target >= 0) {
@@ -7045,7 +7879,7 @@ int main(int argc, char *argv[]) {
         if (seL4_MessageInfo_get_length(info) >= 1 && seL4_GetMR(0) == 6 /* USB_CMD_SIMULATE_STALL */) {
             uint32_t stall_ms = (seL4_MessageInfo_get_length(info) >= 2 && seL4_GetMR(1) != 0)
                                 ? (uint32_t)seL4_GetMR(1) : (USB_STEP_STUCK_TIMEOUT_MS + 5000u);
-            sys_puthex32(console_ep, "[USB] ТЕСТ: имитирую ЗАВИСАНИЕ на шаге \"монтирование exFAT\", мс = ", stall_ms);
+            sys_puthex32(console_ep, "[USB] ТЕСТ: имитирую ЗАВИСАНИЕ на монтировании exFAT, мс = ", stall_ms);
             // Шаг объявляем, прогресс НЕ двигаем — в этом весь смысл.
             driver_state_step(USB_STEP_EXFAT_MOUNT);
             uint64_t deadline = read_cntvct() + (uint64_t)stall_ms * g_cntfrq / 1000;
@@ -7248,7 +8082,30 @@ int main(int argc, char *argv[]) {
         // команды (см. usb_vfs_reply()/VFS_PENDING_REPLY_SLOT выше) — та же
         // защита, что у blk_driver.cpp. Каждая ветка ниже отвечает через
         // usb_vfs_reply(), а не напрямую seL4_Reply().
+        // Признак ставим ДО SaveCaller, а не после. Между двумя строками
+        // окно в одну инструкцию, и перекос выбран сознательно: "признак
+        // есть, капы ещё нет" стоит одной лишней строки в логе, а
+        // обратный порядок ("капа есть, признака нет") стоил бы
+        // НЕСПАСЁННОГО клиента, то есть вечного зависания шелла. Для
+        // механизма спасения быть чуть ретивее — безопасная сторона.
+        driver_state_reply_held(true); // с этой точки root вправе забрать капу и ответить за нас
         seL4_CNode_SaveCaller(SELF_CNODE_SLOT, VFS_PENDING_REPLY_SLOT, 8);
+
+        // issuse.txt №61 — каталог вырос на предыдущей команде (см. ту же
+        // печать в blk_driver и объяснение, почему она здесь, а не в месте
+        // роста).
+        // Молчаливой потери данных быть не должно (см. g_exfat_log_write_lost).
+        if (g_exfat_log_write_lost) {
+            g_exfat_log_write_lost = false;
+            sys_puts(console_ep, "[USB] ВНИМАНИЕ: запись на носитель не дошла (длина файла или хвостовой\n");
+            sys_puts(console_ep, "[USB]   сектор) — часть записанных данных осталась НЕДОСТУПНОЙ. Занятые\n");
+            sys_puts(console_ep, "[USB]   ими кластеры НЕ освобождены: целостность ФС важнее. Проверьте носитель.\n");
+        }
+        if (g_exfat_log_dir_grow) {
+            g_exfat_log_dir_grow = false;
+            sys_puthex32(console_ep, "[USB] каталог вырос, кластеров стало = ", g_exfat_log_dir_grow_clusters);
+            if (g_exfat_log_dir_grow_chain) sys_puts(console_ep, "[USB]   каталог переведён на FAT-цепочку (вплотную было занято).\n");
+        }
 
         if (cmd == 110) { // SYS_LS
             char path[256]; // issuse.txt №42: exFAT-имя до 255 символов, был 64
@@ -7299,10 +8156,19 @@ int main(int argc, char *argv[]) {
             uint32_t offset = seL4_GetMR(1);
             uint32_t bytes_read = 0;
 
-            char filename[256]; // issuse.txt №42
-            my_strlcpy(filename, g_shm_vaddr, sizeof(filename));
+            // issuse.txt №60 — то же, что в blk_driver: MR2 != 0 означает
+            // "работай с областью загрузчика ELF". /sbin сейчас живёт на SD,
+            // но exec с USB-тома обязан идти тем же путём, иначе второй
+            // источник затирания никуда не денется.
+            bool loader_area = (seL4_MessageInfo_get_length(info) >= 3) && (seL4_GetMR(2) != 0);
+            char*    path_at  = loader_area ? (g_shm_vaddr + LOADER_PATH_OFFSET)    : g_shm_vaddr;
+            char*    data_at  = loader_area ? (g_shm_vaddr + LOADER_PAYLOAD_OFFSET) : (g_shm_vaddr + VFS_PAYLOAD_OFFSET);
+            uint32_t data_max = loader_area ? LOADER_PAYLOAD_MAX : VFS_PAYLOAD_MAX;
 
-            bool success = exfat_read_file(&fs, filename, g_shm_vaddr + VFS_PAYLOAD_OFFSET, offset, &bytes_read, VFS_PAYLOAD_MAX);
+            char filename[256]; // issuse.txt №42
+            my_strlcpy(filename, path_at, sizeof(filename));
+
+            bool success = exfat_read_file(&fs, filename, data_at, offset, &bytes_read, data_max);
 
             if (success) {
                 seL4_SetMR(0, 0);

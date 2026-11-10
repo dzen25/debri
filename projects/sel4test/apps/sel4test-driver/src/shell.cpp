@@ -292,6 +292,75 @@ static int simple_atoi(const char *str) {
 // теперь слитые в этот файл, см. run_kill()/run_taskset() ниже). simple_atoi()
 // молча возвращает 0 для мусора вроде "abc" — вызывающий обязан проверить
 // ДО simple_atoi(), если разница между "ввели 0" и "ввели мусор" важна.
+// Число с поддержкой "0x" — адреса и регистры I2C в документации на
+// любое устройство записаны шестнадцатеричными, и заставлять переводить
+// их в десятичные руками было бы издевательством. Возвращает -1 на
+// мусоре, чтобы вызывающий отличил "ввели 0" от "ввели ерунду".
+static int parse_num(const char *str) {
+    if (!str || !*str) return -1;
+    int base = 10;
+    if (str[0] == '0' && (str[1] == 'x' || str[1] == 'X')) { base = 16; str += 2; if (!*str) return -1; }
+    long res = 0;
+    for (const char *p = str; *p; p++) {
+        int d;
+        if (*p >= '0' && *p <= '9') d = *p - '0';
+        else if (base == 16 && *p >= 'a' && *p <= 'f') d = *p - 'a' + 10;
+        else if (base == 16 && *p >= 'A' && *p <= 'F') d = *p - 'A' + 10;
+        else return -1;
+        res = res * base + d;
+        if (res > 0x7fffffff) return -1;
+    }
+    return (int)res;
+}
+
+// Один байт как ровно две шестнадцатеричные цифры (sys_puthex печатает
+// слово целиком, для дампа байтов он не годится).
+static void put_byte_hex(seL4_CPtr console_ep, unsigned v) {
+    const char *h = "0123456789abcdef";
+    char b[3] = { h[(v >> 4) & 0xF], h[v & 0xF], 0 };
+    sys_puts(console_ep, b);
+}
+
+// Единая печать результата операции I2C: сначала человеческая причина
+// отказа, потом (если что-то прочитали) сами байты. Байты лежат в
+// MR2.., прочитанное количество вызывающий передаёт в got — читать
+// регистры сообщения здесь же безопасно, IPC-буфер у потока свой.
+static void i2c_print_result(seL4_CPtr console_ep, seL4_Word err, seL4_Word got) {
+    if (err == GPIO_ERR_NO_DEV)    { sys_puts(console_ep, "Устройство не ответило (NACK) — нет по этому адресу.\n"); return; }
+    if (err == GPIO_ERR_TIMEOUT)   { sys_puts(console_ep, "Таймаут: контроллер не завершил обмен. Проверьте подтяжку SDA/SCL.\n"); return; }
+    if (err == GPIO_ERR_CLKT)      { sys_puts(console_ep, "Устройство слишком долго держало SCL (clock stretch).\n"); return; }
+    if (err == GPIO_ERR_BAD_ARG)   { sys_puts(console_ep, "Недопустимый аргумент.\n"); return; }
+    if (err == GPIO_ERR_NOT_READY) { sys_puts(console_ep, "Контроллер I2C не инициализирован.\n"); return; }
+    if (err != 0)                  { sys_puts(console_ep, "Ошибка обмена.\n"); return; }
+    if (got == 0) { sys_puts(console_ep, "ok\n"); return; }
+    // Сначала ВЫНИМАЕМ байты из регистров сообщения, потом печатаем:
+    // sys_puts — это тоже seL4_Call, и он затирает IPC-буфер. Печать
+    // "по ходу чтения" выдавала бы мусор начиная со второго байта.
+    if (got > (seL4_Word)GPIO_I2C_MAX_LEN) got = (seL4_Word)GPIO_I2C_MAX_LEN;
+    unsigned char data[GPIO_I2C_MAX_LEN];
+    for (seL4_Word i = 0; i < got; i++) data[i] = (unsigned char)(seL4_GetMR(2 + i) & 0xFF);
+    for (seL4_Word i = 0; i < got; i++) {
+        if (i) sys_puts(console_ep, " ");
+        put_byte_hex(console_ep, data[i]);
+    }
+    sys_puts(console_ep, "\n");
+}
+
+// Разбить строку на слова по пробелам НА МЕСТЕ. Возвращает число слов.
+// Тот же приём, что уже применён к конвейерам ниже, только общий.
+static int split_words(char *line, char **out, int max_words) {
+    int n = 0;
+    char *p = line;
+    while (*p && n < max_words) {
+        while (*p == ' ') p++;
+        if (!*p) break;
+        out[n++] = p;
+        while (*p && *p != ' ') p++;
+        if (*p) { *p = '\0'; p++; }
+    }
+    return n;
+}
+
 static bool is_all_digits(const char *str) {
     if (!str || *str == '\0') return false;
     for (const char *p = str; *p; p++) {
@@ -926,8 +995,17 @@ static void build_absolute_path(char* target, const char* arg, int max_len) {
     normalize_absolute_path(target, max_len);
 }
 
-static int vfs_syscall(int syscall_num, seL4_CPtr blk_ep) {
+// issuse.txt №60 — path != nullptr означает "впиши его в SHM САМ, уже под
+// взятым мьютексом". Вызывающий, положивший путь в shm_base ЗАРАНЕЕ, имеет
+// ту же дыру, что была у тестов: пока он идёт к vfs_lock(), другой клиент
+// VFS (фоновый hashtest, например) успевает вписать в ту же общую страницу
+// свой путь, и драйвер получает чужое имя. Живой отказ — см. комментарий у
+// vfs_lock_with_path() в h/sys_client.h.
+// path == nullptr оставлен для команд, которым путь не нужен вообще
+// (например SYS_SYNC) и для тех, кто уже держит мьютекс сам.
+static int vfs_syscall(int syscall_num, seL4_CPtr blk_ep, const char *path = nullptr) {
     vfs_lock();
+    if (path != nullptr) my_strlcpy(shm_base, path, SHM_TOTAL_SIZE);
 
     seL4_SetMR(0, syscall_num);
     seL4_MessageInfo_t info = seL4_MessageInfo_new(0, 0, 0, 1);
@@ -997,13 +1075,15 @@ static bool fetch_usb_volume_list(seL4_CPtr usb_storage_ep, UsbVolumeList &out) 
 // Создаёт PATH_WIFI_PQW, если файла ещё нет. Возвращает false только при
 // ошибке самого создания (SYS_TOUCH), не при "файл уже существует".
 static bool wifi_pqw_ensure_file(seL4_CPtr console_ep, seL4_CPtr blk_ep, bool verbose) {
-    build_absolute_path(shm_base, PATH_WIFI_PQW, SHM_TOTAL_SIZE);
-    if (vfs_syscall(114, blk_ep) == 0) { // SYS_READ_TEXT_FILE — уже существует
+    // issuse.txt №60 — путь готовим в СВОЁМ буфере, а в общую страницу его
+    // впишет vfs_syscall() уже под мьютексом.
+    char pqw[256];
+    build_absolute_path(pqw, PATH_WIFI_PQW, (int)sizeof(pqw));
+    if (vfs_syscall(114, blk_ep, pqw) == 0) { // SYS_READ_TEXT_FILE — уже существует
         if (verbose) sys_puts(console_ep, "[WIFI][PQW] файл знакомых сетей уже существует.\n");
         return true;
     }
-    build_absolute_path(shm_base, PATH_WIFI_PQW, SHM_TOTAL_SIZE);
-    bool ok = vfs_syscall(112, blk_ep) == 0; // SYS_TOUCH
+    bool ok = vfs_syscall(112, blk_ep, pqw) == 0; // SYS_TOUCH
     if (verbose) {
         sys_puts(console_ep, ok ? "[WIFI][PQW] файл отсутствовал, создан пустым.\n"
                                 : "[WIFI][PQW] файл отсутствовал, ОШИБКА создания.\n");
@@ -1013,8 +1093,9 @@ static bool wifi_pqw_ensure_file(seL4_CPtr console_ep, seL4_CPtr blk_ep, bool ve
 
 // Читает PATH_WIFI_PQW целиком в out_buf. false, если файла нет/пуст на чтение.
 static bool wifi_pqw_read_all(seL4_CPtr blk_ep, char* out_buf, int out_cap) {
-    build_absolute_path(shm_base, PATH_WIFI_PQW, SHM_TOTAL_SIZE);
-    if (vfs_syscall(114, blk_ep) != 0) { out_buf[0] = '\0'; return false; }
+    char pqw[256]; // issuse.txt №60 — см. выше
+    build_absolute_path(pqw, PATH_WIFI_PQW, (int)sizeof(pqw));
+    if (vfs_syscall(114, blk_ep, pqw) != 0) { out_buf[0] = '\0'; return false; }
     my_strlcpy(out_buf, shm_base + VFS_PAYLOAD_OFFSET, out_cap);
     return true;
 }
@@ -1088,10 +1169,14 @@ static bool wifi_pqw_rewrite(seL4_CPtr console_ep, seL4_CPtr blk_ep, const char*
     }
     g_pqw_new[out_len] = '\0';
 
-    build_absolute_path(shm_base, PATH_WIFI_PQW, 128);
-    my_strlcpy(shm_base + VFS_PAYLOAD_OFFSET, g_pqw_new, SHM_TOTAL_SIZE - VFS_PAYLOAD_OFFSET);
-
+    // issuse.txt №60 — и путь, и нагрузка пишутся в ОБЩИЕ области, значит
+    // только под взятым мьютексом. До правки оба уезжали туда заранее, и
+    // вклинившийся клиент VFS успевал подменить и имя, и содержимое.
+    char pqw[256];
+    build_absolute_path(pqw, PATH_WIFI_PQW, (int)sizeof(pqw));
     vfs_lock();
+    my_strlcpy(shm_base, pqw, SHM_TOTAL_SIZE);
+    my_strlcpy(shm_base + VFS_PAYLOAD_OFFSET, g_pqw_new, SHM_TOTAL_SIZE - VFS_PAYLOAD_OFFSET);
     seL4_SetMR(0, 113); // SYS_WRITE_FILE
     seL4_SetMR(1, (seL4_Word)out_len);
     seL4_Call(blk_ep, seL4_MessageInfo_new(0, 0, 0, 2));
@@ -1251,28 +1336,78 @@ static void run_ls(char *arg, seL4_CPtr blk_ep, seL4_CPtr usb_storage_ep, seL4_C
         have_usb_entries = fetch_usb_volume_list(usb_storage_ep, vols);
     }
 
-    seL4_CPtr target_ep = route_vfs_path(shm, blk_ep, usb_storage_ep);
-    if (vfs_syscall(110, target_ep) != 0) { // SYS_LS — на успехе пишет листинг прямо в shm
-        if (!(is_mnt_root && have_usb_entries)) {
-            sys_puts(0, "ls: cannot access: No such file or directory\n");
+    // issuse.txt №39 — "/mnt" СИНТЕТИЧЕСКИЙ: такого каталога нет ни на SD,
+    // ни на томах, его содержимое целиком складывает шелл из списка точек
+    // монтирования. Раньше мы всё равно спрашивали о нём драйвер, тот
+    // честно отвечал "ls: directory not found", шелл печатал это сообщение
+    // И ТУТ ЖЕ выводил содержимое. Теперь к драйверу за ним не ходим вовсе.
+    if (is_mnt_root) {
+        if (!have_usb_entries) {
+            sys_puts(0, "ls: /mnt пуст — ни один USB-том не смонтирован\n");
             return;
         }
-    } else {
-        sys_puts(0, shm);
-    }
-    if (have_usb_entries) {
         for (int i = 0; i < USB_MAX_DEVICES; i++) {
             if (!vols.mounted[i]) continue;
             sys_puts(0, " [DIR] ");
             sys_puts(0, vols.name[i]);
             sys_puts(0, "\n");
         }
+        return;
     }
+
+    seL4_CPtr target_ep = route_vfs_path(shm, blk_ep, usb_storage_ep);
+    // issuse.txt №60 — путь уезжает в общую страницу уже под мьютексом.
+    // route_vfs_path() правит буфер НА МЕСТЕ (срезает "/mnt"), поэтому
+    // забираем результат ПОСЛЕ маршрутизации, а не до.
+    char lspath[256];
+    my_strlcpy(lspath, shm, (int)sizeof(lspath));
+    if (vfs_syscall(110, target_ep, lspath) != 0) { // SYS_LS — на успехе пишет листинг прямо в shm
+        sys_puts(0, "ls: cannot access: No such file or directory\n");
+        return;
+    }
+    sys_puts(0, shm);
 }
 
 static bool is_safe_terminal_byte(unsigned char c) {
     if (c >= 0x20 && c <= 0x7E) return true; // печатаемый ASCII
+    // issuse.txt №39 — НАЙДЕНО НА ЖЕЛЕЗЕ 2026-11-09: файл с кириллицей
+    // внутри `cat` печатать отказывался ("содержит небезопасные для
+    // терминала байты"), то есть записать UTF-8 можно было, а прочитать
+    // нет. Байты >= 0x80 не управляющие: это продолжение UTF-8, терминал
+    // собирает знак сам. Отсекаем по-прежнему только то, что реально
+    // опасно — C0-управляющие (включая ESC, иначе содержимое файла могло
+    // бы увести терминал в escape-последовательность) и DEL.
+    if (c >= 0x80) return true;
     return c == '\n' || c == '\t' || c == '\r';
+}
+
+// issuse.txt №39 — РЕДАКТОР СТРОКИ СЧИТАЕТ ЗНАКИ, А НЕ БАЙТЫ.
+// НАЙДЕНО НА ЖЕЛЕЗЕ 2026-11-09: имена с кириллицей после правки exFAT
+// ЧИТАЮТСЯ правильно (`ls` показал каталог "Видео" вместо "?????"), но
+// ввести такое имя было нельзя — ветка печатных символов принимала только
+// 0x20..0x7E, и байты UTF-8 молча исчезали: `touch /root/привет.txt`
+// доходил до драйвера как `/root/.txt` и создавал файл ".txt".
+// Поэтому ввод теперь принимает и байты >= 0x80, а всё, что раньше
+// считалось в БАЙТАХ, пересчитано в ЗНАКИ: курсор терминала двигается по
+// колонкам, и для двухбайтного символа "назад на 2 байта" увело бы его не
+// туда, порвав перерисовку хвоста строки.
+static inline bool utf8_is_cont(char c) { return ((unsigned char)c & 0xC0u) == 0x80u; }
+// Сколько ЗНАКОВ (не байт) в строке: continuation-байты не занимают колонку.
+static int utf8_cols(const char *s) {
+    int n = 0;
+    for (; *s; s++) if (!utf8_is_cont(*s)) n++;
+    return n;
+}
+// Начало знака, в который попадает байт pos (или сам pos, если он ведущий).
+static int utf8_start_of(const char *s, int pos) {
+    while (pos > 0 && utf8_is_cont(s[pos])) pos--;
+    return pos;
+}
+// Длина знака, начинающегося в pos (в байтах).
+static int utf8_len_at(const char *s, int pos) {
+    int n = 1;
+    while (s[pos + n] != '\0' && utf8_is_cont(s[pos + n])) n++;
+    return n;
 }
 
 static void run_cat(char *arg, seL4_CPtr blk_ep, seL4_CPtr usb_storage_ep) {
@@ -1437,8 +1572,10 @@ static void run_cp(char *arg, seL4_CPtr blk_ep, seL4_CPtr usb_storage_ep) {
     if (!write_ok) { sys_puts(0, "cp: запись в приёмник не удалась\n"); return; }
     if (first_chunk) {
         // Источник пуст — приёмник всё равно обязан появиться, пустым.
-        build_absolute_path(shm_base, dst, SHM_TOTAL_SIZE);
-        vfs_syscall(112, dst_ep); // SYS_TOUCH (сам берёт блокировку)
+        char dstpath[256]; // issuse.txt №60 — путь впишет vfs_syscall под мьютексом
+        build_absolute_path(dstpath, dst, (int)sizeof(dstpath));
+        route_vfs_path(dstpath, dst_ep, dst_ep); // срезать "/mnt", ep уже выбран
+        vfs_syscall(112, dst_ep, dstpath); // SYS_TOUCH (сам берёт блокировку)
     }
 }
 
@@ -1448,10 +1585,10 @@ static void run_touch(char *arg, seL4_CPtr blk_ep, seL4_CPtr usb_storage_ep) {
     char *p = arg;
     char *start_of_arg;
     while ((start_of_arg = next_token(&p)) != nullptr) {
-        char *shm = shm_base;
-        build_absolute_path(shm, start_of_arg, SHM_TOTAL_SIZE);
-        seL4_CPtr target_ep = route_vfs_path(shm, blk_ep, usb_storage_ep);
-        int status = vfs_syscall(112, target_ep);
+        char tpath[256]; // issuse.txt №60 — см. vfs_syscall()
+        build_absolute_path(tpath, start_of_arg, (int)sizeof(tpath));
+        seL4_CPtr target_ep = route_vfs_path(tpath, blk_ep, usb_storage_ep);
+        int status = vfs_syscall(112, target_ep, tpath);
         if (status == 1) {
             sys_puts(0, "touch: '");
             sys_puts(0, start_of_arg);
@@ -1470,10 +1607,11 @@ static void run_mkdir(char *arg, seL4_CPtr blk_ep, seL4_CPtr usb_storage_ep) {
     char *p = arg;
     char *start_of_arg;
     while ((start_of_arg = next_token(&p)) != nullptr) {
-        char *shm = shm_base;
-        build_absolute_path(shm, start_of_arg, SHM_TOTAL_SIZE);
-        seL4_CPtr target_ep = route_vfs_path(shm, blk_ep, usb_storage_ep);
+        char mpath[256]; // issuse.txt №60 — путь в общую страницу только под мьютексом
+        build_absolute_path(mpath, start_of_arg, (int)sizeof(mpath));
+        seL4_CPtr target_ep = route_vfs_path(mpath, blk_ep, usb_storage_ep);
         vfs_lock();
+        my_strlcpy(shm_base, mpath, SHM_TOTAL_SIZE);
         seL4_SetMR(0, 117); // SYS_MKDIR
         seL4_Call(target_ep, seL4_MessageInfo_new(0, 0, 0, 1));
         int ret = seL4_GetMR(0);
@@ -1497,10 +1635,10 @@ static void run_rm(char *arg, seL4_CPtr blk_ep, seL4_CPtr usb_storage_ep) {
     char *p = arg;
     char *start_of_arg;
     while ((start_of_arg = next_token(&p)) != nullptr) {
-        char *shm = shm_base;
-        build_absolute_path(shm, start_of_arg, SHM_TOTAL_SIZE);
-        seL4_CPtr target_ep = route_vfs_path(shm, blk_ep, usb_storage_ep);
-        if (vfs_syscall(120, target_ep) != 0) {
+        char rpath[256]; // issuse.txt №60 — см. vfs_syscall()
+        build_absolute_path(rpath, start_of_arg, (int)sizeof(rpath));
+        seL4_CPtr target_ep = route_vfs_path(rpath, blk_ep, usb_storage_ep);
+        if (vfs_syscall(120, target_ep, rpath) != 0) {
             sys_puts(0, "rm: cannot remove '");
             sys_puts(0, start_of_arg);
             sys_puts(0, "': No such file or directory\n");
@@ -1563,10 +1701,17 @@ static void run_mv(char *arg, seL4_CPtr blk_ep, seL4_CPtr usb_storage_ep) {
         sys_puts(0, "': Invalid cross-device link\n");
         return;
     }
-    seL4_CPtr target_ep = route_vfs_path(shm, blk_ep, usb_storage_ep);
-    route_vfs_path(shm + 128, blk_ep, usb_storage_ep);
+    // issuse.txt №60 — оба имени уезжают в общую страницу под мьютексом.
+    // Маршрутизируем на СВОИХ копиях: route_vfs_path правит буфер на месте.
+    char old_final[128], new_final[128];
+    my_strlcpy(old_final, shm, sizeof(old_final));
+    my_strlcpy(new_final, shm + 128, sizeof(new_final));
+    seL4_CPtr target_ep = route_vfs_path(old_final, blk_ep, usb_storage_ep);
+    route_vfs_path(new_final, blk_ep, usb_storage_ep);
 
     vfs_lock();
+    my_strlcpy(shm_base, old_final, 128);
+    my_strlcpy(shm_base + 128, new_final, SHM_TOTAL_SIZE - 128);
     seL4_SetMR(0, 116); // SYS_RENAME
     seL4_Call(target_ep, seL4_MessageInfo_new(0, 0, 0, 1));
     int ret_val = seL4_GetMR(0);
@@ -1765,6 +1910,7 @@ int main(int argc, char *argv[]) {
     seL4_CPtr blk_ep     = ipc->msg[BOOT_BLK_EP];
     seL4_CPtr usb_storage_ep = ipc->msg[BOOT_USB_STORAGE_EP]; // Milestone 9 (Фаза 14, закрытие) — маршрутизация /mnt/usb0
     seL4_CPtr wifi_ep    = ipc->msg[BOOT_WIFI_EP]; // Фаза 4, Милстоун 4.1 (см. wifi_driver.cpp)
+    seL4_CPtr gpio_ep    = ipc->msg[BOOT_GPIO_EP]; // gpio_driver: пины и шина I2C1
     vfs_mutex_ep         = ipc->msg[BOOT_VFS_MUTEX_NTFN_CAP]; // Фаза 6 (SMP, см. common.h)
     g_vfs_root_ep        = root_ep; // issuse.txt №70 — см. vfs_lock()/vfs_unlock() выше
 
@@ -1900,19 +2046,113 @@ int main(int argc, char *argv[]) {
 
             if (c == '\r' || c == '\n') { sys_puts(console_ep, "\n"); break; }
 
-            else if (c == 27) { // ESC — читаем ещё 2 байта, чтобы распознать стрелку
+            else if (c == 27) { // ESC — начало последовательности терминала
+                // РАЗБОР ЦЕЛИКОМ. Раньше здесь читались РОВНО два байта
+                // после ESC, и всё, кроме ESC [ A/B/C/D, отбрасывалось.
+                // Для клавиш, которые терминал присылает как
+                // ESC [ <число> ~ (Delete, Insert, PgUp/PgDn, F5-F12),
+                // это означало, что завершающий '~' оставался в потоке и
+                // попадал в ветку печатных символов ниже — нажатие Delete
+                // ВСТАВЛЯЛО В СТРОКУ "~". Проявлялось и из minicom, то
+                // есть это был баг редактора, а не клавиатуры.
                 char c1 = sys_read_blocking(console_ep);
-                if (c1 != '[') continue;
-                char c2 = sys_read_blocking(console_ep);
+                // F1-F4 приходят как ESC O P/Q/R/S (SS3). Финальный байт
+                // обязан быть съеден, иначе он напечатается буквой P/Q/R/S.
+                if (c1 == 'O') { sys_read_blocking(console_ep); continue; }
+                if (c1 != '[') continue; // одиночный ESC или неизвестный вводной байт
 
-                if (c2 == 'D') { // Влево
-                    if (cur > 0) { cur--; sys_puts(console_ep, "\x1b[D"); sys_flush(console_ep); }
+                // issuse.txt №30 — РАЗБОР CSI ПО СПЕЦИФИКАЦИИ, А НЕ ПО
+                // СПИСКУ ЗНАКОМЫХ КЛАВИШ.
+                // Прежний разбор знал ровно две формы (буква сразу после
+                // '[' и "число + '~'") и на всём остальном оставлял хвост
+                // последовательности в потоке — а он тут же попадал в ветку
+                // печатных символов и ВСТАВЛЯЛСЯ В КОМАНДНУЮ СТРОКУ. Именно
+                // этот класс и наблюдался на F5: у разных терминалов она
+                // кодируется по-разному (xterm "ESC [ 1 5 ~", Linux-консоль
+                // "ESC [ [ E", с модификаторами "ESC [ 1 5 ; 2 ~"), и формы
+                // с ';' или с вторым '[' прежний код не дочитывал.
+                // По ECMA-48: после CSI идут параметрические байты
+                // 0x30-0x3F, затем промежуточные 0x20-0x2F, и ровно один
+                // финальный 0x40-0x7E, который и завершает последовательность.
+                // Теперь мы дочитываем до финального байта ВСЕГДА — что бы
+                // терминал ни присылал, в строку не утечёт ни один байт.
+                char act = 0;
+                int  num = -1;         // первый числовой параметр, -1 если его не было
+                bool linux_bracket = false; // форма Linux-консоли "ESC [ [ X" (F1-F5)
+                {
+                    char fin = 0;
+                    for (int guard = 0; guard < 24; guard++) {
+                        char d = sys_read_blocking(console_ep);
+                        unsigned char u = (unsigned char)d;
+                        if (guard == 0 && d == '[') { linux_bracket = true; continue; }
+                        if (u >= 0x30 && u <= 0x3F) { // параметрический байт
+                            if (d >= '0' && d <= '9') num = (num < 0 ? 0 : num) * 10 + (d - '0');
+                            else if (num < 0) num = -2; // параметр есть, но не число (';' первым и т.п.)
+                            continue;
+                        }
+                        if (u >= 0x20 && u <= 0x2F) continue; // промежуточный байт
+                        fin = d; break;                        // финальный байт (0x40-0x7E) либо мусор
+                    }
+                    if (linux_bracket) {
+                        // F1-F5 Linux-консоли. Финальную букву мы уже съели,
+                        // делать по ним нечего — просто не печатаем её.
+                        continue;
+                    }
+                    if (fin == '~') {
+                        // Клавиши, которые терминал кодирует числом.
+                        if (num == 1)      act = 'H'; // Home (длинная форма)
+                        else if (num == 3) act = 'd'; // Delete
+                        else if (num == 4) act = 'F'; // End (длинная форма)
+                        else               act = 0;   // Insert(2), PgUp(5), PgDn(6), F5-F12(15..24)
+                    } else {
+                        // Буквенный финал: стрелки A/B/C/D, Home 'H', End 'F'.
+                        act = fin;
+                    }
                 }
-                else if (c2 == 'C') { // Вправо
-                    if (cur < i) { cur++; sys_puts(console_ep, "\x1b[C"); sys_flush(console_ep); }
+                if (act == 0) continue;
+
+                // issuse.txt №39 — курсор ходит по ЗНАКАМ: встать посреди
+                // многобайтного символа значит порвать и буфер, и перерисовку.
+                if (act == 'D') { // Влево
+                    if (cur > 0) { cur = utf8_start_of(cmd, cur - 1); sys_puts(console_ep, "\x1b[D"); sys_flush(console_ep); }
                 }
-                else if (c2 == 'A' || c2 == 'B') { // Вверх/вниз — навигация по истории команд
-                    if (c2 == 'A') {
+                else if (act == 'C') { // Вправо
+                    if (cur < i) { cur += utf8_len_at(cmd, cur); sys_puts(console_ep, "\x1b[C"); sys_flush(console_ep); }
+                }
+                else if (act == 'H') { // Home — в начало строки
+                    if (cur > 0) {
+                        char saved = cmd[cur]; cmd[cur] = '\0';
+                        int cols = utf8_cols(cmd);
+                        cmd[cur] = saved;
+                        sys_puts(console_ep, "\x1b["); sys_putdec((seL4_Word)cols); sys_puts(console_ep, "D");
+                        cur = 0; sys_flush(console_ep);
+                    }
+                }
+                else if (act == 'F') { // End — в конец строки
+                    if (cur < i) {
+                        sys_puts(console_ep, "\x1b["); sys_putdec((seL4_Word)utf8_cols(cmd + cur)); sys_puts(console_ep, "C");
+                        cur = i; sys_flush(console_ep);
+                    }
+                }
+                else if (act == 'd') { // Delete — удалить символ ПОД курсором
+                    // Тот же перерисовщик, что у Backspace ниже, только без
+                    // "\b" и без сдвига курсора влево: удаляется символ
+                    // справа от позиции, сама позиция не меняется.
+                    if (cur < i) {
+                        hist_nav = 0;
+                        int del = utf8_len_at(cmd, cur); // issuse.txt №39 — целый знак
+                        for (int k = cur; k + del <= i; k++) cmd[k] = cmd[k + del];
+                        i -= del;
+                        cmd[i] = '\0';
+                        sys_puts(console_ep, cmd + cur); // перепечатать хвост
+                        sys_puts(console_ep, " ");        // затереть колонку, уехавшую за конец
+                        int back = utf8_cols(cmd + cur) + 1;
+                        sys_puts(console_ep, "\x1b["); sys_putdec((seL4_Word)back); sys_puts(console_ep, "D");
+                        sys_flush(console_ep);
+                    }
+                }
+                else if (act == 'A' || act == 'B') { // Вверх/вниз — навигация по истории команд
+                    if (act == 'A') {
                         if (hist_nav == 0) my_strlcpy(saved_line, cmd, (int)sizeof(saved_line));
                         if (hist_nav < cmd_history_count) hist_nav++;
                     } else {
@@ -1946,20 +2186,28 @@ int main(int argc, char *argv[]) {
             else if (c == 127 || c == '\b') {
                 if (cur > 0) {
                     hist_nav = 0;
-                    for (int k = cur - 1; k < i - 1; k++) cmd[k] = cmd[k + 1];
-                    i--; cur--;
+                    // issuse.txt №39 — удаляем ЦЕЛЫЙ знак, а не один байт:
+                    // иначе от двухбайтного символа остался бы обрубок, и
+                    // строка уехала бы в мусор на экране и в буфере.
+                    int start = utf8_start_of(cmd, cur - 1);
+                    int del = cur - start;
+                    for (int k = start; k + del <= i; k++) cmd[k] = cmd[k + del];
+                    i -= del; cur = start;
                     cmd[i] = '\0';
 
-                    sys_puts(console_ep, "\b");      // курсор на позицию удаляемого символа
+                    sys_puts(console_ep, "\b");      // курсор на позицию удалённого ЗНАКА (одна колонка)
                     sys_puts(console_ep, cmd + cur);  // перепечатать хвост строки после удаления
-                    sys_puts(console_ep, " ");        // затереть "хвост" от старой, более длинной строки
-                    int back = (i - cur) + 1;
+                    sys_puts(console_ep, " ");        // затереть колонку, уехавшую за конец
+                    int back = utf8_cols(cmd + cur) + 1;
                     sys_puts(console_ep, "\x1b["); sys_putdec((seL4_Word)back); sys_puts(console_ep, "D");
                     sys_flush(console_ep);
                 }
             }
 
-            else if (c >= 32 && c <= 126) {
+            // issuse.txt №39 — принимаем и байты UTF-8 (>= 0x80), не только
+            // печатный ASCII. Байты знака приходят по одному, и это нормально:
+            // в буфер они складываются подряд, а терминал соберёт знак сам.
+            else if ((unsigned char)c >= 32 && (unsigned char)c != 127) {
                 if (i >= 255) continue; // issuse.txt №49/№30: буфер полон — символ съедаем, не вставляем
                 hist_nav = 0;
                 for (int k = i; k > cur; k--) cmd[k] = cmd[k - 1];
@@ -1967,8 +2215,10 @@ int main(int argc, char *argv[]) {
                 i++; cur++;
                 cmd[i] = '\0';
 
-                sys_puts(console_ep, cmd + cur - 1); // новый символ + всё, что после него по курсору
-                int back = i - cur;
+                sys_puts(console_ep, cmd + cur - 1); // новый байт + всё, что после него по курсору
+                // Назад — на число ЗНАКОВ хвоста, а не байт: курсор терминала
+                // ходит по колонкам.
+                int back = utf8_cols(cmd + cur);
                 if (back > 0) { sys_puts(console_ep, "\x1b["); sys_putdec((seL4_Word)back); sys_puts(console_ep, "D"); }
                 sys_flush(console_ep);
             }
@@ -2068,6 +2318,209 @@ int main(int argc, char *argv[]) {
             if (my_strcmp(cmd_ptr, "time") == 0) {
                 seL4_Word current = sys_get_time(timer_ep);
                 sys_puts(console_ep, "Time: "); sys_putdec(current); sys_puts(console_ep, " ms since epoch\n");
+            }
+
+            else if (my_strncmp(cmd_ptr, "gpio", 4) == 0 && (cmd_ptr[4] == '\0' || cmd_ptr[4] == ' ')) {
+                if (gpio_ep == 0) { sys_puts(console_ep, "gpio: драйвер недоступен (RPI4_ENABLE_GPIO=false?)\n"); continue; }
+                // НАЙДЕНО НА ЖЕЛЕЗЕ 2026-11-08: разбирать cmd_ptr НЕЛЬЗЯ.
+                // Выше (см. "char *arg = cmd_ptr" в начале разбора строки)
+                // шелл уже разрезал команду: первый пробел ЗАМЕНЁН на '\0',
+                // а хвост отдан в arg. Поэтому split_words(cmd_ptr) всегда
+                // возвращал РОВНО ОДНО слово, и ветка nw == 1 (печать
+                // состояния) срабатывала на ЛЮБОЙ ввод — то есть
+                // "gpio <пин>" и все подкоманды i2c были недостижимы в
+                // принципе. Собираем список сами: слово 0 — сама команда,
+                // дальше аргументы из arg. Так все индексы w[1], w[2]...
+                // ниже остаются теми же, что и задумывались.
+                // split_words расставляет '\0' ПО МЕСТУ, прямо в cmd[] —
+                // это безопасно: history_push(cmd) уже произошёл выше, а
+                // разбор конвейера ('|') закончен до этой ветки.
+                char *w[8];
+                w[0] = cmd_ptr;
+                int nw = 1 + (arg ? split_words(arg, w + 1, 7) : 0);
+
+                if (nw == 1) { // "gpio" — состояние драйвера
+                    seL4_SetMR(0, GPIO_CMD_STATUS);
+                    seL4_Call(gpio_ep, seL4_MessageInfo_new(0, 0, 0, 1));
+                    // Забираем ответ ДО любой печати: sys_puts сам делает
+                    // seL4_Call и затирает регистры сообщения.
+                    seL4_Word core_hz = seL4_GetMR(1), divi = seL4_GetMR(2);
+                    seL4_Word bus_hz = seL4_GetMR(3), from_fw = seL4_GetMR(4);
+                    sys_puts(console_ep, "core clock: "); sys_putdec(core_hz);
+                    sys_puts(console_ep, from_fw ? " Гц (от прошивки)\n" : " Гц (номинал, прошивка не ответила)\n");
+                    sys_puts(console_ep, "I2C1:       "); sys_putdec(bus_hz);
+                    sys_puts(console_ep, " Гц, делитель "); sys_putdec(divi);
+                    sys_puts(console_ep, ", на GPIO2/GPIO3 (контакты 3 и 5)\n");
+                    sys_puts(console_ep, "Использование: gpio <пин> [in|out|alt0..alt5|0|1|up|down|none]\n");
+                    continue;
+                }
+
+                int pin = parse_num(w[1]);
+                if (pin < 0) { sys_puts(console_ep, "gpio: номер пина не распознан\n"); continue; }
+
+                if (nw == 2) { // "gpio N" — показать пин
+                    seL4_SetMR(0, GPIO_CMD_INFO);
+                    seL4_SetMR(1, (seL4_Word)pin);
+                    seL4_Call(gpio_ep, seL4_MessageInfo_new(0, 0, 0, 2));
+                    seL4_Word st = seL4_GetMR(0), f = seL4_GetMR(1), lvl = seL4_GetMR(2), pu = seL4_GetMR(3);
+                    if (st != 0) { sys_puts(console_ep, "gpio: недопустимый пин\n"); continue; }
+                    static const char *fn[8] = { "вход", "выход", "ALT5", "ALT4", "ALT0", "ALT1", "ALT2", "ALT3" };
+                    static const char *pl[4] = { "нет", "вверх", "вниз", "(зарезервировано)" };
+                    sys_puts(console_ep, "GPIO"); sys_putdec((seL4_Word)pin);
+                    sys_puts(console_ep, ": функция "); sys_puts(console_ep, fn[f & 7]);
+                    sys_puts(console_ep, ", уровень "); sys_putdec(lvl);
+                    sys_puts(console_ep, ", подтяжка "); sys_puts(console_ep, pl[pu & 3]);
+                    sys_puts(console_ep, "\n");
+                    continue;
+                }
+
+                // "gpio N <что-то>" — изменить пин
+                const char *a = w[2];
+                seL4_Word cmd = 0, arg = 0;
+                if      (my_strcmp(a, "in")   == 0) { cmd = GPIO_CMD_SET_FUNC; arg = GPIO_FSEL_INPUT; }
+                else if (my_strcmp(a, "out")  == 0) { cmd = GPIO_CMD_SET_FUNC; arg = GPIO_FSEL_OUTPUT; }
+                else if (my_strcmp(a, "alt0") == 0) { cmd = GPIO_CMD_SET_FUNC; arg = GPIO_FSEL_ALT0; }
+                else if (my_strcmp(a, "alt1") == 0) { cmd = GPIO_CMD_SET_FUNC; arg = GPIO_FSEL_ALT1; }
+                else if (my_strcmp(a, "alt2") == 0) { cmd = GPIO_CMD_SET_FUNC; arg = GPIO_FSEL_ALT2; }
+                else if (my_strcmp(a, "alt3") == 0) { cmd = GPIO_CMD_SET_FUNC; arg = GPIO_FSEL_ALT3; }
+                else if (my_strcmp(a, "alt4") == 0) { cmd = GPIO_CMD_SET_FUNC; arg = GPIO_FSEL_ALT4; }
+                else if (my_strcmp(a, "alt5") == 0) { cmd = GPIO_CMD_SET_FUNC; arg = GPIO_FSEL_ALT5; }
+                else if (my_strcmp(a, "up")   == 0) { cmd = GPIO_CMD_SET_PULL; arg = GPIO_PULL_UP; }
+                else if (my_strcmp(a, "down") == 0) { cmd = GPIO_CMD_SET_PULL; arg = GPIO_PULL_DOWN; }
+                else if (my_strcmp(a, "none") == 0) { cmd = GPIO_CMD_SET_PULL; arg = GPIO_PULL_NONE; }
+                else if (my_strcmp(a, "0") == 0 || my_strcmp(a, "1") == 0) { cmd = GPIO_CMD_WRITE; arg = (a[0] == '1'); }
+                else { sys_puts(console_ep, "gpio: не понял действие (in|out|alt0..alt5|0|1|up|down|none)\n"); continue; }
+
+                seL4_SetMR(0, cmd);
+                seL4_SetMR(1, (seL4_Word)pin);
+                seL4_SetMR(2, arg);
+                seL4_Call(gpio_ep, seL4_MessageInfo_new(0, 0, 0, 3));
+                if (seL4_GetMR(0) != 0) sys_puts(console_ep, "gpio: драйвер отказал (недопустимый пин или аргумент)\n");
+                else sys_puts(console_ep, "ok\n");
+            }
+
+            else if (my_strncmp(cmd_ptr, "i2c", 3) == 0 && (cmd_ptr[3] == '\0' || cmd_ptr[3] == ' ')) {
+                if (gpio_ep == 0) { sys_puts(console_ep, "i2c: драйвер недоступен (RPI4_ENABLE_GPIO=false?)\n"); continue; }
+                // 40 слов, а не GPIO_I2C_MAX_LEN+4: стек процесса — 4
+                // страницы (см. STACK_PAGES в main.cpp), и массив на 68
+                // указателей в одной ветке вместе с cmd/saved_line/cmd2 по
+                // 256 байт — уже заметная доля. Руками столько байт в одну
+                // команду всё равно не вводят; протокол при этом по-прежнему
+                // принимает до GPIO_I2C_MAX_LEN для программных клиентов.
+                // Та же правка, что в ветке gpio выше (и та же причина):
+                // cmd_ptr к этому моменту содержит ТОЛЬКО слово "i2c",
+                // хвост лежит в arg.
+                char *w[40];
+                w[0] = cmd_ptr;
+                int nw = 1 + (arg ? split_words(arg, w + 1, 39) : 0);
+
+                if (nw < 2) {
+                    sys_puts(console_ep, "i2c scan                      — найти устройства на шине\n");
+                    sys_puts(console_ep, "i2c speed <Гц>                — задать частоту (100000 / 400000)\n");
+                    sys_puts(console_ep, "i2c read  <адрес> <сколько>   — прочитать байты\n");
+                    sys_puts(console_ep, "i2c write <адрес> <байт>...   — записать байты\n");
+                    sys_puts(console_ep, "i2c reg   <адрес> <рег> <n>   — записать номер регистра и прочитать n байт\n");
+                    sys_puts(console_ep, "Числа можно писать как 0x48. Шина — GPIO2/GPIO3, контакты 3 и 5.\n");
+                    continue;
+                }
+
+                if (my_strcmp(w[1], "scan") == 0) {
+                    sys_puts(console_ep, "Опрашиваю адреса 0x03-0x77...\n");
+                    seL4_SetMR(0, GPIO_CMD_I2C_SCAN);
+                    seL4_Call(gpio_ep, seL4_MessageInfo_new(0, 0, 0, 1));
+                    if (seL4_GetMR(0) != 0) { sys_puts(console_ep, "i2c: опрос не удался\n"); continue; }
+                    seL4_Word bits[4] = { seL4_GetMR(1), seL4_GetMR(2), seL4_GetMR(3), seL4_GetMR(4) };
+                    int found = 0;
+                    for (int a2 = 0; a2 < 128; a2++) {
+                        if (!((bits[a2 / 32] >> (a2 % 32)) & 1)) continue;
+                        sys_puts(console_ep, found ? ", 0x" : "Найдены: 0x");
+                        put_byte_hex(console_ep, (unsigned)a2);
+                        found++;
+                    }
+                    if (found) {
+                        sys_puts(console_ep, "\n");
+                        // issuse.txt №24 — РЕЗУЛЬТАТ НЕДОСТОВЕРЕН, и молчать об
+                        // этом нельзя. На живом железе скан на ПУСТОЙ шине
+                        // "находил" 58 адресов: контроллер BSC после
+                        // неответившего адреса не завершает передачу (в
+                        // статусе остаётся бит TA), и следующий опрос видит
+                        // чужой DONE как подтверждение. Четыре попытки лечения
+                        // не помогли, причина не найдена — поэтому до её
+                        // выяснения команда честно предупреждает, а не выдаёт
+                        // список за истину.
+                        sys_puts(console_ep, "ВНИМАНИЕ: список НЕДОСТОВЕРЕН (issuse.txt №24) — опрос адресов на этом\n");
+                        sys_puts(console_ep, "  контроллере даёт ложные срабатывания: на пустой шине он находит все\n");
+                        sys_puts(console_ep, "  чётные адреса. Доверять можно только отсутствию находок.\n");
+                    } else {
+                        sys_puts(console_ep, "Ничего не найдено. Проверьте питание устройства, SDA/SCL и подтяжку.\n");
+                    }
+                    continue;
+                }
+
+                if (my_strcmp(w[1], "speed") == 0) {
+                    if (nw < 3) { sys_puts(console_ep, "i2c speed: нужна частота в Гц\n"); continue; }
+                    int hz = parse_num(w[2]);
+                    if (hz <= 0) { sys_puts(console_ep, "i2c speed: частота не распознана\n"); continue; }
+                    seL4_SetMR(0, GPIO_CMD_I2C_SPEED);
+                    seL4_SetMR(1, (seL4_Word)hz);
+                    seL4_Call(gpio_ep, seL4_MessageInfo_new(0, 0, 0, 2));
+                    seL4_Word got_hz = seL4_GetMR(1), got_div = seL4_GetMR(2); // до печати, см. i2c_print_result
+                    sys_puts(console_ep, "Частота шины: "); sys_putdec(got_hz);
+                    sys_puts(console_ep, " Гц (делитель "); sys_putdec(got_div); sys_puts(console_ep, ")\n");
+                    continue;
+                }
+
+                // Дальше у всех команд первый аргумент — адрес.
+                if (nw < 3) { sys_puts(console_ep, "i2c: не хватает аргументов\n"); continue; }
+                int addr = parse_num(w[2]);
+                if (addr < 0 || addr > 0x7f) { sys_puts(console_ep, "i2c: адрес должен быть в диапазоне 0x00-0x7f\n"); continue; }
+
+                if (my_strcmp(w[1], "read") == 0) {
+                    int n = (nw >= 4) ? parse_num(w[3]) : 1;
+                    if (n <= 0 || n > GPIO_I2C_MAX_LEN) { sys_puts(console_ep, "i2c read: сколько байт? (1..64)\n"); continue; }
+                    seL4_SetMR(0, GPIO_CMD_I2C_READ);
+                    seL4_SetMR(1, (seL4_Word)addr);
+                    seL4_SetMR(2, (seL4_Word)n);
+                    seL4_Call(gpio_ep, seL4_MessageInfo_new(0, 0, 0, 3));
+                    i2c_print_result(console_ep, seL4_GetMR(0), seL4_GetMR(1));
+                    continue;
+                }
+
+                if (my_strcmp(w[1], "write") == 0) {
+                    int n = nw - 3;
+                    if (n <= 0 || n > GPIO_I2C_MAX_LEN) { sys_puts(console_ep, "i2c write: нужен хотя бы один байт (не больше 64)\n"); continue; }
+                    seL4_SetMR(0, GPIO_CMD_I2C_WRITE);
+                    seL4_SetMR(1, (seL4_Word)addr);
+                    seL4_SetMR(2, (seL4_Word)n);
+                    bool bad = false;
+                    for (int i = 0; i < n; i++) {
+                        int v = parse_num(w[3 + i]);
+                        if (v < 0 || v > 255) { bad = true; break; }
+                        seL4_SetMR(3 + i, (seL4_Word)v);
+                    }
+                    if (bad) { sys_puts(console_ep, "i2c write: байт должен быть 0..255\n"); continue; }
+                    seL4_Call(gpio_ep, seL4_MessageInfo_new(0, 0, 0, (seL4_Word)(3 + n)));
+                    i2c_print_result(console_ep, seL4_GetMR(0), 0);
+                    continue;
+                }
+
+                if (my_strcmp(w[1], "reg") == 0) {
+                    if (nw < 5) { sys_puts(console_ep, "i2c reg: нужны адрес, регистр и сколько байт читать\n"); continue; }
+                    int reg = parse_num(w[3]);
+                    int n = parse_num(w[4]);
+                    if (reg < 0 || reg > 255) { sys_puts(console_ep, "i2c reg: номер регистра 0..255\n"); continue; }
+                    if (n <= 0 || n > GPIO_I2C_MAX_LEN) { sys_puts(console_ep, "i2c reg: сколько байт? (1..64)\n"); continue; }
+                    seL4_SetMR(0, GPIO_CMD_I2C_RDWR);
+                    seL4_SetMR(1, (seL4_Word)addr);
+                    seL4_SetMR(2, 1); // пишем один байт — номер регистра
+                    seL4_SetMR(3, (seL4_Word)n);
+                    seL4_SetMR(4, (seL4_Word)reg);
+                    seL4_Call(gpio_ep, seL4_MessageInfo_new(0, 0, 0, 5));
+                    i2c_print_result(console_ep, seL4_GetMR(0), seL4_GetMR(1));
+                    continue;
+                }
+
+                sys_puts(console_ep, "i2c: не понял подкоманду (scan|speed|read|write|reg)\n");
             }
 
             else if (my_strcmp(cmd_ptr, "uptime") == 0) {
@@ -3026,7 +3479,7 @@ int main(int argc, char *argv[]) {
             }
 
             else if (my_strcmp(cmd_ptr, "help") == 0) {
-                const char* help_text = "Available: help, time, uptime, date, temp, mboxprobe, cpufreq, peripherals, sleep, ls, ps, cat, cp, grep, echo (> и >>), exec, kill, recover, driver (stop/start/restart), exit, shm, pid, mkdir, cd, pwd, history, ping, send, sendto, recv, netstat, ntp, wifiprobe, wifi (start/stop/restart/scan/connect/clean/status), touch, rm, mv, balance, reboot, usbreset\n";
+                const char* help_text = "Available: help, time, uptime, date, temp, mboxprobe, cpufreq, peripherals, sleep, ls, ps, cat, cp, grep, echo (> и >>), exec, kill, recover, driver (stop/start/restart), exit, shm, pid, mkdir, cd, pwd, history, ping, send, sendto, recv, netstat, ntp, wifiprobe, wifi (start/stop/restart/scan/connect/clean/status), touch, rm, mv, balance, reboot, usbreset, gpio, i2c (scan/speed/read/write/reg), scsi [reset]\n";
                 if (is_piping) {
                     sys_write(pipe_fd, help_text);
                     sys_pipe_wr_close(pipe_fd);
@@ -3077,6 +3530,57 @@ int main(int argc, char *argv[]) {
             else if (my_strcmp(cmd_ptr, "usbreset") == 0) { run_pcie_reset(root_ep); }
             else if (my_strcmp(cmd_ptr, "taskset") == 0) { run_taskset(arg, root_ep); }
             else if (my_strcmp(cmd_ptr, "usb") == 0) { run_usb(root_ep); }
+
+            // issuse.txt №58 — счётчики фаз SCSI были доступны ТОЛЬКО
+            // logtest'у (cmd 125/126), а он пишет и на томе, смонтированном
+            // только для чтения, не запускается вовсе. Между тем именно эти
+            // числа различают две причины двукратного падения скорости
+            // после горячего подключения: если удвоилось ЧИСЛО команд при
+            // том же объёме — дело в дроблении (rmax), если выросло время
+            // фазы данных при том же числе — в самой передаче.
+            // Аргументы берём из arg, а НЕ из cmd_ptr: см. урок №56, к
+            // этому месту cmd_ptr содержит одно слово.
+            else if (my_strcmp(cmd_ptr, "scsi") == 0) {
+                if (usb_storage_ep == 0) { sys_puts(console_ep, "scsi: usb_driver недоступен\n"); continue; }
+                // БЕЗ vfs_lock(), и это ВАЖНО. Счётчики 125/126 живут в
+                // регистрах сообщения и общей памяти не касаются вовсе, так
+                // что защищать нечего. А цена ошибки высокая: 2026-11-08
+                // первый же вызов `scsi reset` пришёл на usb_driver, который
+                // как раз вставал, шелл заблокировался НАВСЕГДА — и, держа
+                // при этом глобальный мьютекс, утащил за собой любую другую
+                // VFS-команду, включая `df` по SD. Диагностическая команда
+                // не должна уметь добивать систему. (vfs_lock() я скопировал
+                // из logtest, где он осмыслен: тот рядом же пишет в SHM.)
+                // Сам блокирующий вызов к вставшему драйверу этим не лечится
+                // — см. issuse.txt №55, там причина и направление.
+                if (arg && my_strcmp(arg, "reset") == 0) {
+                    seL4_SetMR(0, 125);
+                    seL4_Call(usb_storage_ep, seL4_MessageInfo_new(0, 0, 0, 1));
+                    sys_puts(console_ep, "scsi: счётчики обнулены\n");
+                    continue;
+                }
+                seL4_SetMR(0, 126);
+                seL4_MessageInfo_t r = seL4_Call(usb_storage_ep, seL4_MessageInfo_new(0, 0, 0, 1));
+                // Регистры забираем СРАЗУ и целиком: sys_puts сам делает
+                // seL4_Call и затирает их (та же грабля, что в wifiprobe).
+                seL4_Word n = seL4_MessageInfo_get_length(r);
+                seL4_Word m[14];
+                for (int i = 0; i < 14; i++) m[i] = (seL4_Word)i < n ? seL4_GetMR(i) : 0;
+                if (n < 11) { sys_puts(console_ep, "scsi: драйвер не знает команды 126\n"); continue; }
+                sys_puts(console_ep, "команд всего:      "); sys_putdec(m[0]);
+                sys_puts(console_ep, "\nбайт всего:        "); sys_putdec(m[4]);
+                sys_puts(console_ep, "\nмкс CBW/данные/CSW: "); sys_putdec(m[1]);
+                sys_puts(console_ep, " / "); sys_putdec(m[2]);
+                sys_puts(console_ep, " / "); sys_putdec(m[3]);
+                sys_puts(console_ep, "\nчтений:            "); sys_putdec(m[5]);
+                sys_puts(console_ep, ", байт "); sys_putdec(m[6]);
+                sys_puts(console_ep, "\nзаписей:           "); sys_putdec(m[7]);
+                sys_puts(console_ep, ", байт "); sys_putdec(m[8]);
+                sys_puts(console_ep, "\nmax секторов за команду (чтение/запись): "); sys_putdec(m[9]);
+                sys_puts(console_ep, " / "); sys_putdec(m[10]);
+                sys_puts(console_ep, "\nпредел тома max_sectors_per_io: "); sys_putdec(m[11]);
+                sys_puts(console_ep, "\n");
+            }
 
             else if (my_strncmp(cmd_ptr, "./", 2) == 0) {
                 // Пользователь ввел команду типа ./test.elf

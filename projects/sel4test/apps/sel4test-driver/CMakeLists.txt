@@ -53,10 +53,27 @@ target_link_options(net_driver PRIVATE "-nostdlib" "-static")
 target_link_options(net_driver PRIVATE "-Wl,-e,_start")
 target_link_libraries(net_driver sel4 sel4runtime muslc)
 
+# Драйвер GPIO/I2C (is_driver == 7). В CPIO вместе с остальными —
+# грузится при загрузке, а не с диска (как wifi_driver).
+add_executable(gpio_driver src/gpio_driver.cpp)
+target_compile_options(gpio_driver PRIVATE "-fno-exceptions" "-fno-rtti")
+target_include_directories(gpio_driver PRIVATE "${CMAKE_BINARY_DIR}/libsel4/autoconf" "${CMAKE_BINARY_DIR}/kernel/gen_config" "${CMAKE_BINARY_DIR}/libsel4/gen_config")
+target_link_options(gpio_driver PRIVATE "-nostdlib" "-static")
+target_link_options(gpio_driver PRIVATE "-Wl,-e,_start")
+target_link_libraries(gpio_driver sel4 sel4runtime muslc)
+
 # USB драйвер (Фаза 14 — xHCI bring-up + перечисление, см. ROADMAP.md).
 # Компилируется в CPIO вместе с uart/timer/blk/net (не отдельно грузимый с
 # диска, как wifi_driver) — см. RPI4_ENABLE_USB/is_driver==6 в main.cpp.
 add_executable(usb_driver src/usb_driver.cpp src/exfat.cpp)
+# Драйверы линкуются -nostdlib, то есть libstdc++ и libgcc_eh рядом нет.
+# Любой локальный объект с деструктором (у нас StepScope в usb_driver.cpp,
+# он возвращает шаг watchdog'а на выходе из вложенного помощника) заставляет
+# GCC сослаться на __gxx_personality_v0/_Unwind_* — и линковка падает с
+# "undefined reference to __gxx_personality_v0". Исключений в этом бинаре
+# нет и быть не может, поэтому выключаем их явно; это штатная настройка для
+# freestanding-кода, а не обход проблемы.
+target_compile_options(usb_driver PRIVATE "-fno-exceptions" "-fno-rtti")
 target_include_directories(usb_driver PRIVATE "${CMAKE_BINARY_DIR}/libsel4/autoconf" "${CMAKE_BINARY_DIR}/kernel/gen_config" "${CMAKE_BINARY_DIR}/libsel4/gen_config")
 target_link_options(usb_driver PRIVATE "-nostdlib" "-static")
 target_link_options(usb_driver PRIVATE "-Wl,-e,_start")
@@ -92,6 +109,7 @@ echo 'shell' >> file_list.txt
 echo 'blk_driver' >> file_list.txt
 echo 'net_driver' >> file_list.txt # <--- ДОБАВЬ ЭТУ СТРОКУ
 echo 'usb_driver' >> file_list.txt
+echo 'gpio_driver' >> file_list.txt
 cat file_list.txt | cpio -o -H newc > archive.cpio
 
 echo '.section ._archive_cpio,\"aw\"' > archive.S
@@ -109,8 +127,9 @@ add_custom_command(
     COMMAND ${CMAKE_COMMAND} -E copy "$<TARGET_FILE:blk_driver>" "${CMAKE_CURRENT_BINARY_DIR}/blk_driver"
     COMMAND ${CMAKE_COMMAND} -E copy "$<TARGET_FILE:net_driver>" "${CMAKE_CURRENT_BINARY_DIR}/net_driver"
     COMMAND ${CMAKE_COMMAND} -E copy "$<TARGET_FILE:usb_driver>" "${CMAKE_CURRENT_BINARY_DIR}/usb_driver"
+    COMMAND ${CMAKE_COMMAND} -E copy "$<TARGET_FILE:gpio_driver>" "${CMAKE_CURRENT_BINARY_DIR}/gpio_driver"
     COMMAND bash "${CMAKE_CURRENT_BINARY_DIR}/pack_vfs.sh"
-    DEPENDS uart_driver timer_driver shell blk_driver net_driver usb_driver
+    DEPENDS uart_driver timer_driver shell blk_driver net_driver usb_driver gpio_driver
 )
 
 # ===================================================================
@@ -167,7 +186,7 @@ target_link_libraries(test_app sel4 sel4runtime muslc)
 # issuse.txt №62 (расследование) — префикс sbtest_ (не sb_!) — тестовые хуки
 # (см. src/tests/) специально НЕ трогали при слиянии выше, остаются
 # отдельными ELF; build_and_sign.sh раскладывает их в load_chain/RPI/sbin/tests/.
-set(PSYCH_TEST_TOOLS holdshm proxytest recovertest stresstest ctrlbytetest timedread clonetest killwindow coretest hotplugtest stalltest spawnloop orphantest logtest hashtest)
+set(PSYCH_TEST_TOOLS holdshm proxytest recovertest stresstest ctrlbytetest timedread clonetest killwindow coretest hotplugtest stalltest spawnloop orphantest logtest hashtest dirfulltest)
 foreach(tool ${PSYCH_TEST_TOOLS})
     add_executable(sbtest_${tool} src/tests/${tool}.cpp)
     target_include_directories(sbtest_${tool} PRIVATE src "${CMAKE_BINARY_DIR}/libsel4/autoconf" "${CMAKE_BINARY_DIR}/kernel/gen_config" "${CMAKE_BINARY_DIR}/libsel4/gen_config")

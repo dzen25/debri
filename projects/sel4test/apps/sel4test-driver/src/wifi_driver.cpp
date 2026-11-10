@@ -1555,8 +1555,13 @@ static bool sdio_f2_read(seL4_CPtr console_ep, uint8_t *out, uint32_t len) {
 // заголовка + 12 байт sdpcm-заголовка = максимум 1448 байт на кадр.
 constexpr uint32_t WIFI_SDPCM_TX_BUF_CAP = 1536;
 alignas(4) static uint8_t g_sdpcm_tx_buf[WIFI_SDPCM_TX_BUF_CAP];
-constexpr uint32_t WIFI_SDPCM_RX_BUF_CAP = 512;
-alignas(4) static uint8_t g_sdpcm_rx_buf[WIFI_SDPCM_RX_BUF_CAP];
+// RX-буфер здесь БОЛЬШЕ НЕ ЖИВЁТ. Приём целиком у диспетчера кадров F2
+// (см. sdpcm_get_frame ниже, issuse.txt №4/№5): раньше у трёх читателей
+// было три своих буфера и три независимых пути к одной и той же шине, и
+// каждый выбрасывал кадры чужого канала. Отдельные буферы удалены
+// намеренно — пока они существуют, через них можно случайно обойти
+// диспетчер и вернуть ровно тот дефект, из-за которого потеря кадров и
+// сломала `wifi connect`.
 static uint8_t g_sdpcm_tx_seq = 0;
 
 // Фаза 4.5 (см. ROADMAP.md) — капа на нотификацию общего IRQ 158 (EMMC2/
@@ -1668,14 +1673,172 @@ static bool sdpcm_send_data(seL4_CPtr console_ep, const uint8_t *eth_frame, uint
     return sdio_f2_write(console_ep, g_data_tx_buf, padded_len);
 }
 
-// Фаза 4.5.5 (Wi-Fi data-plane, RX) — отдельный буфер: g_sdpcm_rx_buf занят
-// внутри блокирующих WIFI_CMD_CONNECT/SCAN (control-канал), g_event_rx_buf —
-// во время скана/join (event-канал); обычный IP-трафик читается независимо
-// от них, из heartbeat-тика главного цикла (см. main()), пока эти два не
-// заняты (т.е. НЕ во время wifi connect/scan — см. известное ограничение
-// плана: в эти окна data-кадры теряются, не чинится в этой версии).
-constexpr uint32_t WIFI_DATA_RX_BUF_CAP = 2048;
-alignas(4) static uint8_t g_data_rx_buf[WIFI_DATA_RX_BUF_CAP];
+// Фаза 4.5.5 (Wi-Fi data-plane, RX) — своего буфера у data-канала тоже
+// больше нет, и прежнее ограничение снято: "в окна wifi connect/scan
+// data-кадры теряются" было следствием трёх независимых читателей, а не
+// чем-то неизбежным. Теперь приём один, см. диспетчер ниже.
+
+// ============================================================================
+// === ДИСПЕТЧЕР КАДРОВ F2 (issuse.txt №4 и №5 — одна причина на оба) ===
+// ============================================================================
+// В очереди F2 кадры ВСЕХ каналов физически перемешаны, а канал становится
+// известен только ПОСЛЕ чтения (тег внутри кадра). До сих пор каждый
+// читатель — control-ожидание, событийное ожидание, чтение данных —
+// забирал кадр с шины и, если канал оказался не его, МОЛЧА ВЫБРАСЫВАЛ его.
+// Отсюда росли сразу два пункта:
+//   №5: пока синхронно исполняется `wifi connect`/`wifi scan`, data-кадры
+//       не читаются вовсе, а те, что всплывают, выбрасываются. Попытка
+//       дренировать data-канал внутри ожидания join ЛОМАЛА connect
+//       насмерть (5/5 таймаутов), потому что дренаж выдёргивал и
+//       выбрасывал ровно тот EVENT-кадр, которого ждал join;
+//   №4: после успешного connect канал событий не читается никогда —
+//       deauth/disassoc разбираются только внутри ожидания join, — и
+//       состояние "подключено" остаётся навсегда.
+// Поэтому лечение одно: кадр чужого канала не выбрасывать, а ПРИДЕРЖАТЬ.
+// Ниже — единственная точка, которая снимает кадры с шины. Нужный канал
+// отдаётся вызывающему, остальные складываются в очередь и ждут своего
+// читателя.
+//
+// ПОЛИТИКА ПЕРЕПОЛНЕНИЯ выбрана не "кто пришёл последним", а по цене
+// потери: первым вытесняется самый старый DATA-кадр (это IP, его потеря
+// штатна — транспорт переспросит), и только если ни одного DATA нет —
+// самый старый кадр вообще. Control и event теряются последними, потому
+// что их ждут синхронно и потеря превращается в таймаут операции.
+constexpr uint32_t SDPCM_FRAME_CAP   = 2048; // самый большой кадр, который мы готовы принять (data-путь и раньше брал 2048)
+constexpr int      SDPCM_QUEUE_DEPTH = 6;
+
+struct SdpcmFrame {
+    bool     used;
+    uint32_t seq;      // порядок поступления: события обязаны отдаваться в порядке прихода
+    uint32_t len;      // len16 из заголовка
+    uint8_t  channel;
+    alignas(4) uint8_t buf[SDPCM_FRAME_CAP];
+};
+
+static SdpcmFrame g_sdpcm_q[SDPCM_QUEUE_DEPTH];
+static SdpcmFrame g_sdpcm_cur;              // кадр, выданный наружу
+static uint32_t   g_sdpcm_seq_next = 1;
+static uint32_t   g_sdpcm_dropped = 0;      // сколько кадров потеряно из-за переполнения
+static uint32_t   g_sdpcm_queued = 0;       // сколько придержано (диагностика)
+
+static void sdpcm_frame_copy(SdpcmFrame* dst, const SdpcmFrame* src) {
+    dst->used = src->used; dst->seq = src->seq; dst->len = src->len; dst->channel = src->channel;
+    uint32_t n = src->len;
+    if (n > SDPCM_FRAME_CAP) n = SDPCM_FRAME_CAP;
+    for (uint32_t i = 0; i < n; i++) dst->buf[i] = src->buf[i];
+}
+
+// Прочитать ОДИН кадр с шины. false — кадра нет либо мусор (не фатально,
+// вызывающий просто ждёт дальше). out_fatal — кадр не влезает/обрыв чтения
+// остатка, после такого продолжать бессмысленно.
+static bool sdpcm_read_raw(seL4_CPtr console_ep, SdpcmFrame* dst, bool* out_fatal) {
+    *out_fatal = false;
+    if (!sdio_f2_read(0, dst->buf, BRCMF_FIRSTREAD)) return false;
+
+    uint16_t len16 = (uint16_t)(dst->buf[0] | (dst->buf[1] << 8));
+    uint16_t chk16 = (uint16_t)(dst->buf[2] | (dst->buf[3] << 8));
+    // Чек-сумма не сошлась / len16 == 0 / короче заголовка — это "кадра ещё
+    // нет", а не ошибка: спекулятивные чтения так выглядят штатно.
+    if ((uint16_t)~(len16 ^ chk16) != 0 || len16 < SDPCM_HDRLEN) return false;
+
+    if (len16 > BRCMF_FIRSTREAD) {
+        uint32_t remaining = len16 - BRCMF_FIRSTREAD;
+        uint32_t padded = (remaining + 3u) & ~3u;
+        if (BRCMF_FIRSTREAD + padded > SDPCM_FRAME_CAP) {
+            wifi_vputhex32(console_ep, "[WIFI][SDPCM] кадр не влезает в буфер, длина = ", len16);
+            *out_fatal = true;
+            return false;
+        }
+        if (!sdio_f2_read(console_ep, dst->buf + BRCMF_FIRSTREAD, padded)) {
+            wifi_vputs(console_ep, "[WIFI][SDPCM] чтение остатка кадра не прошло\n");
+            *out_fatal = true;
+            return false;
+        }
+    }
+    dst->len = len16;
+    dst->channel = (uint8_t)(dst->buf[5] & 0x0F);
+    dst->used = true;
+    return true;
+}
+
+// Придержать кадр чужого канала. Политика переполнения — см. выше.
+static void sdpcm_queue_push(const SdpcmFrame* f) {
+    int slot = -1;
+    for (int i = 0; i < SDPCM_QUEUE_DEPTH; i++) if (!g_sdpcm_q[i].used) { slot = i; break; }
+    if (slot < 0) {
+        int victim = -1; uint32_t best = 0;
+        for (int i = 0; i < SDPCM_QUEUE_DEPTH; i++) {
+            if (g_sdpcm_q[i].channel != (uint8_t)SDPCM_DATA_CHANNEL) continue;
+            if (victim < 0 || g_sdpcm_q[i].seq < best) { victim = i; best = g_sdpcm_q[i].seq; }
+        }
+        if (victim < 0) { // ни одного data — жертвуем самым старым вообще
+            for (int i = 0; i < SDPCM_QUEUE_DEPTH; i++) {
+                if (victim < 0 || g_sdpcm_q[i].seq < best) { victim = i; best = g_sdpcm_q[i].seq; }
+            }
+        }
+        slot = victim;
+        g_sdpcm_dropped++;
+    }
+    sdpcm_frame_copy(&g_sdpcm_q[slot], f);
+    g_sdpcm_q[slot].used = true;
+    g_sdpcm_queued++;
+}
+
+// Старейший придержанный кадр нужного канала — в g_sdpcm_cur.
+static bool sdpcm_queue_take(uint8_t channel) {
+    int found = -1; uint32_t best = 0;
+    for (int i = 0; i < SDPCM_QUEUE_DEPTH; i++) {
+        if (!g_sdpcm_q[i].used || g_sdpcm_q[i].channel != channel) continue;
+        if (found < 0 || g_sdpcm_q[i].seq < best) { found = i; best = g_sdpcm_q[i].seq; }
+    }
+    if (found < 0) return false;
+    sdpcm_frame_copy(&g_sdpcm_cur, &g_sdpcm_q[found]);
+    g_sdpcm_q[found].used = false;
+    return true;
+}
+
+// Выбросить придержанные кадры одного канала. Нужно ровно там, где
+// устаревшие кадры и надо выбросить (хвост прошлого скана), и ТОЛЬКО для
+// того канала, про который вызывающий это знает.
+static void sdpcm_queue_drop_channel(uint8_t channel) {
+    for (int i = 0; i < SDPCM_QUEUE_DEPTH; i++) {
+        if (g_sdpcm_q[i].used && g_sdpcm_q[i].channel == channel) g_sdpcm_q[i].used = false;
+    }
+}
+
+// ЕДИНСТВЕННАЯ точка получения кадра. Сначала смотрим придержанные, потом
+// шину; всё, что пришло не по нашему каналу, придерживаем, а не теряем.
+// Успех: кадр лежит в g_sdpcm_cur (len/channel заполнены), указатель на
+// его начало — g_sdpcm_cur.buf. Он живёт до СЛЕДУЮЩЕГО успешного вызова:
+// чужие кадры в этот буфер не пишутся, они идут в очередь.
+static bool sdpcm_get_frame(seL4_CPtr console_ep, uint8_t want_channel, bool* out_fatal) {
+    *out_fatal = false;
+    if (sdpcm_queue_take(want_channel)) return true;
+
+    // Потолок на число чужих кадров за один вызов: не позволяем бесконечно
+    // выгребать шину, если наш канал молчит, а чужой сыпет.
+    // Временный кадр — СТАТИЧЕСКИЙ, не на стеке: 2 КБ в кадре вызова у
+    // драйвера, который и так держит большие буферы, это лишний риск без
+    // всякой выгоды. Драйвер однопоточный, реентерабельность не нужна.
+    static SdpcmFrame tmp;
+    for (int guard = 0; guard < SDPCM_QUEUE_DEPTH + 2; guard++) {
+        tmp.used = false;
+        bool fatal = false;
+        if (!sdpcm_read_raw(console_ep, &tmp, &fatal)) {
+            if (fatal) { *out_fatal = true; }
+            return false; // кадра нет — вызывающий ждёт дальше
+        }
+        if (tmp.channel == want_channel) {
+            tmp.seq = g_sdpcm_seq_next++;
+            sdpcm_frame_copy(&g_sdpcm_cur, &tmp);
+            g_sdpcm_cur.used = true;
+            return true;
+        }
+        tmp.seq = g_sdpcm_seq_next++;
+        sdpcm_queue_push(&tmp);
+    }
+    return false;
+}
 
 // Пробует прочитать и разобрать ОДИН data-кадр (SDPCM_DATA_CHANNEL) из F2 —
 // по образцу sdpcm_try_read_one_frame() ниже, но принимает (не отбрасывает)
@@ -1684,42 +1847,85 @@ alignas(4) static uint8_t g_data_rx_buf[WIFI_DATA_RX_BUF_CAP];
 // используется для EVENT-канала при разборе join/escan-событий). Отдаёт
 // указатель на настоящий Ethernet-кадр (после sdpcm+BCDC заголовков).
 static bool sdpcm_try_read_one_data_frame(seL4_CPtr console_ep, uint8_t **out_eth, uint32_t *out_len) {
-    if (!sdio_f2_read(0, g_data_rx_buf, BRCMF_FIRSTREAD)) return false;
+    // issuse.txt №5 — через диспетчер: кадр чужого канала теперь не
+    // выбрасывается, а придерживается, и попавшийся по дороге EVENT
+    // достанется ожидающему join, а не исчезнет. Именно на этом сломалась
+    // прежняя попытка дренировать data-канал.
+    bool fatal = false;
+    if (!sdpcm_get_frame(console_ep, (uint8_t)SDPCM_DATA_CHANNEL, &fatal)) return false;
 
-    uint16_t len16 = (uint16_t)(g_data_rx_buf[0] | (g_data_rx_buf[1] << 8));
-    uint16_t chk16 = (uint16_t)(g_data_rx_buf[2] | (g_data_rx_buf[3] << 8));
-    bool checksum_ok = (uint16_t)~(len16 ^ chk16) == 0;
-    if (!checksum_ok || len16 < SDPCM_HDRLEN) return false;
-
-    uint8_t channel = g_data_rx_buf[5] & 0x0F;
-    uint8_t dat_offset = g_data_rx_buf[7];
-    if (channel != SDPCM_DATA_CHANNEL || dat_offset < SDPCM_HDRLEN || dat_offset > len16) {
-        return false; // control/событие — не наш кадр, молча пропускаем
-    }
-
-    if (len16 > BRCMF_FIRSTREAD) {
-        uint32_t remaining = len16 - BRCMF_FIRSTREAD;
-        uint32_t remaining_padded = (remaining + 3u) & ~3u;
-        if (BRCMF_FIRSTREAD + remaining_padded > WIFI_DATA_RX_BUF_CAP) {
-            wifi_vputs(console_ep, "[WIFI][DATA] WARN: RX-кадр не влезает в буфер, отброшен\n");
-            return false;
-        }
-        if (!sdio_f2_read(console_ep, g_data_rx_buf + BRCMF_FIRSTREAD, remaining_padded)) {
-            wifi_vputs(console_ep, "[WIFI][DATA] WARN: чтение остатка RX-кадра не прошло\n");
-            return false;
-        }
-    }
+    const uint8_t *fr = g_sdpcm_cur.buf;
+    uint32_t len16 = g_sdpcm_cur.len;
+    uint8_t dat_offset = fr[7];
+    if (dat_offset < SDPCM_HDRLEN || dat_offset > len16) return false;
 
     uint32_t payload_off = dat_offset;
     uint32_t payload_len = len16 - dat_offset;
     if (payload_len < BCDC_HEADER_LEN) return false;
-    uint8_t bcdc_data_offset = g_data_rx_buf[payload_off + 3];
+    uint8_t bcdc_data_offset = fr[payload_off + 3];
     uint32_t hdr_skip = BCDC_HEADER_LEN + (uint32_t)bcdc_data_offset * 4u;
     if (hdr_skip >= payload_len) return false;
 
-    *out_eth = g_data_rx_buf + payload_off + hdr_skip;
+    *out_eth = g_sdpcm_cur.buf + payload_off + hdr_skip;
     *out_len = payload_len - hdr_skip;
     return true;
+}
+
+// issuse.txt №4 — ОБНАРУЖЕНИЕ РАЗРЫВА СВЯЗИ ПОСЛЕ УСПЕШНОГО CONNECT.
+// Раньше deauth/disassoc разбирались ТОЛЬКО внутри
+// wifi_wait_for_join_result(), а это единственная точка вызова — внутри
+// самого wifi_connect(). После успешного подключения канал событий не
+// читался больше никогда, и состояние "подключено" оставалось навсегда:
+// точку доступа можно было выключить или унести, а `wifi status`/`ping`/
+// `ntp` продолжали считать линк поднятым, пока не сделаешь `wifi connect`
+// руками. Падение было видно только по таймаутам транспорта.
+// Теперь event-канал читается в heartbeat-тике через общий диспетчер
+// (чужие кадры не теряются, см. sdpcm_get_frame), и линк честно
+// опускается с указанием причины.
+// Разбор ограничен ровно тем, что нужно для состояния линка: остальные
+// события печатаются только в verbose и ни на что не влияют.
+static bool wifi_event_is_link_down(const uint8_t *fr, uint32_t len16, uint32_t *out_reason_code,
+                                     uint32_t *out_event_type) {
+    uint8_t dat_offset = fr[7];
+    if (dat_offset < SDPCM_HDRLEN || dat_offset > len16) return false;
+    uint32_t payload_off = dat_offset;
+    uint32_t payload_len = len16 - dat_offset;
+    if (payload_len < BCDC_HEADER_LEN) return false;
+    uint32_t hdr_skip = BCDC_HEADER_LEN + (uint32_t)fr[payload_off + 3] * 4u;
+    if (payload_len < hdr_skip + BRCMF_EVENT_HDR_LEN) return false;
+
+    uint32_t ev = payload_off + hdr_skip;
+    uint16_t eth_proto = (uint16_t)(((uint16_t)fr[ev + 12] << 8) | fr[ev + 13]);
+    uint32_t brcm_off = ev + ETHHDR_LEN;
+    bool oui_ok = (fr[brcm_off + 5] == 0x00 && fr[brcm_off + 6] == 0x10 && fr[brcm_off + 7] == 0x18);
+    uint16_t usr_subtype = (uint16_t)(((uint16_t)fr[brcm_off + 8] << 8) | fr[brcm_off + 9]);
+    if (eth_proto != ETH_P_LINK_CTL || !oui_ok || usr_subtype != BCMILCP_BCM_SUBTYPE_EVENT) return false;
+
+    uint32_t msg_off = brcm_off + BRCM_ETHHDR_LEN;
+    uint16_t flags = (uint16_t)(((uint16_t)fr[msg_off + BRCMF_EVENT_MSG_FLAGS_OFF] << 8)
+                                | fr[msg_off + BRCMF_EVENT_MSG_FLAGS_OFF + 1]);
+    uint32_t event_type = ((uint32_t)fr[msg_off + 4] << 24) | ((uint32_t)fr[msg_off + 5] << 16)
+                        | ((uint32_t)fr[msg_off + 6] << 8)  |  (uint32_t)fr[msg_off + 7];
+    uint32_t reason    = ((uint32_t)fr[msg_off + 12] << 24) | ((uint32_t)fr[msg_off + 13] << 16)
+                        | ((uint32_t)fr[msg_off + 14] << 8) |  (uint32_t)fr[msg_off + 15];
+    if (out_event_type) *out_event_type = event_type;
+
+    if (event_type == BRCMF_E_DEAUTH || event_type == BRCMF_E_DEAUTH_IND) {
+        if (out_reason_code) *out_reason_code = WIFI_LINK_REASON_DEAUTH;
+        (void)reason;
+        return true;
+    }
+    if (event_type == BRCMF_E_DISASSOC || event_type == BRCMF_E_DISASSOC_IND) {
+        if (out_reason_code) *out_reason_code = WIFI_LINK_REASON_DISASSOC;
+        return true;
+    }
+    // У BRCMF_E_LINK направление в ФЛАГАХ, а не в status: бит есть — линк
+    // поднят, бита нет — опущен. Эталон различает ровно так.
+    if (event_type == BRCMF_E_LINK && (flags & BRCMF_EVENT_MSG_LINK) == 0) {
+        if (out_reason_code) *out_reason_code = WIFI_LINK_REASON_LINK_DOWN;
+        return true;
+    }
+    return false;
 }
 
 // Честный wall-clock таймаут (ARM generic timer — см. wifi_wait_chipclkcsr()
@@ -1769,37 +1975,15 @@ static bool backplane_read32_retry(uint32_t addr, uint32_t *out, seL4_CPtr conso
 // *out_fatal отличает эту ситуацию от настоящей неисправимой ошибки (кадр
 // не влезает в буфер), после которой вызывающий код обязан сдаться.
 static bool sdpcm_try_read_one_frame(seL4_CPtr console_ep, uint8_t **out_payload, uint32_t *out_len, bool *out_fatal) {
-    *out_fatal = false;
-    if (!sdio_f2_read(0, g_sdpcm_rx_buf, BRCMF_FIRSTREAD)) return false;
+    // issuse.txt №5 — через диспетчер. Раньше эта функция выбрасывала всё,
+    // что не CONTROL: ответ прошивки дожидался своего кадра, а события и
+    // данные, попавшиеся по дороге, исчезали. Теперь они ждут в очереди.
+    if (!sdpcm_get_frame(console_ep, (uint8_t)SDPCM_CONTROL_CHANNEL, out_fatal)) return false;
 
-    uint16_t len16 = (uint16_t)(g_sdpcm_rx_buf[0] | (g_sdpcm_rx_buf[1] << 8));
-    uint16_t chk16 = (uint16_t)(g_sdpcm_rx_buf[2] | (g_sdpcm_rx_buf[3] << 8));
-    bool checksum_ok = (uint16_t)~(len16 ^ chk16) == 0;
-    // чек-сумма не сошлась/len16==0/короче заголовка — считаем это "кадра ещё нет" (особенно для
-    // спекулятивных попыток), не фатально, просто ждём дальше молча
-    if (!checksum_ok || len16 < SDPCM_HDRLEN) return false;
-
-    uint8_t channel = g_sdpcm_rx_buf[5] & 0x0F;
-    uint8_t dat_offset = g_sdpcm_rx_buf[7];
-    if (channel != SDPCM_CONTROL_CHANNEL || dat_offset < SDPCM_HDRLEN || dat_offset > len16) {
-        return false; // событие/данные, не наш ответ, ждём дальше молча
-    }
-
-    if (len16 > BRCMF_FIRSTREAD) {
-        uint32_t remaining = len16 - BRCMF_FIRSTREAD;
-        uint32_t remaining_padded = (remaining + 3u) & ~3u;
-        if (BRCMF_FIRSTREAD + remaining_padded > WIFI_SDPCM_RX_BUF_CAP) {
-            sys_puts(console_ep, "[WIFI][SDPCM] FAIL: ответ не влезает в RX-буфер\n");
-            *out_fatal = true;
-            return false;
-        }
-        if (!sdio_f2_read(console_ep, g_sdpcm_rx_buf + BRCMF_FIRSTREAD, remaining_padded)) {
-            sys_puts(console_ep, "[WIFI][SDPCM] FAIL: чтение остатка кадра\n");
-            *out_fatal = true;
-            return false;
-        }
-    }
-    *out_payload = g_sdpcm_rx_buf + dat_offset;
+    uint32_t len16 = g_sdpcm_cur.len;
+    uint8_t dat_offset = g_sdpcm_cur.buf[7];
+    if (dat_offset < SDPCM_HDRLEN || dat_offset > len16) return false;
+    *out_payload = g_sdpcm_cur.buf + dat_offset;
     *out_len = len16 - dat_offset;
     return true;
 }
@@ -2519,10 +2703,9 @@ static bool wifi_dcmd_set_int_pair(seL4_CPtr console_ep, uint32_t cmd, int32_t v
     return wifi_ioctl(console_ep, cmd, true, g_ioctl_iobuf, sizeof(g_ioctl_iobuf), 8u, &out_len);
 }
 
-// Буфер под приём кадров EVENT-канала — общий для escan-диагностики и
-// ожидания результата join (ниже).
-constexpr uint32_t WIFI_EVENT_RX_BUF_CAP = 512;
-alignas(4) static uint8_t g_event_rx_buf[WIFI_EVENT_RX_BUF_CAP];
+// Буфера EVENT-канала тоже больше нет: кадры событий приходят из общего
+// диспетчера (sdpcm_get_frame), и ожидание join с escan-диагностикой
+// разбирают их по тем же смещениям от g_sdpcm_cur.buf.
 
 // Списки каналов для "wifi scan -f 2/5" — при явном выборе диапазона
 // сканируются ТОЛЬКО эти каналы (быстрее, чем слепой проход по всем),
@@ -2785,10 +2968,14 @@ static void wifi_print_escan_bss(seL4_CPtr console_ep, const uint8_t *buf, uint3
     char ssid[33];
     for (uint32_t i = 0; i < ssid_len; i++) {
         uint8_t c = buf[bss_off + BRCMF_BSS_INFO_SSID_OFF + i];
-        // Непечатаемые байты (в редких скрытых/нестандартных SSID) заменяем,
-        // а не печатаем как есть — это просто консоль UART, не терминал с
-        // полноценной обработкой произвольных байт.
-        ssid[i] = (c >= 0x20 && c < 0x7F) ? (char)c : '?';
+        // ЖИВОЙ ФАКТ 2026-11-09: сеть с кириллическим именем печаталась как
+        // "????????????". SSID по стандарту (802.11, SSID element) — ПРОСТО
+        // БАЙТЫ, и на практике это UTF-8; наша консоль их пропускает, а
+        // терминал собирает сам (ровно так же решено с именами файлов, см.
+        // issuse.txt №39). Поэтому байты >= 0x80 печатаем КАК ЕСТЬ.
+        // Заменяем только управляющие: они бы увели терминал в escape-
+        // последовательность, а SSID — не доверенные данные из эфира.
+        ssid[i] = (c >= 0x20 && c != 0x7F) ? (char)c : '?';
     }
     ssid[ssid_len] = 0;
 
@@ -2859,22 +3046,27 @@ static bool wifi_scan_bss_already_seen(const uint8_t *bssid) {
 // перестал сам добавлять 15-секундную задержку. Явно опустошаем очередь
 // здесь же, а не полагаемся на то, что следующий вызов сам разберётся.
 static void wifi_scan_drain_stale_frames(seL4_CPtr console_ep) {
+    // issuse.txt №5 — ВЫЧЕРПЫВАЕМ ЧЕРЕЗ ДИСПЕТЧЕР, а не в мусор.
+    // Прежняя версия читала кадры подряд и выбрасывала ВСЕ, не разбирая
+    // канала: вместе с хвостом прошлого скана улетали и data-кадры (а при
+    // неудачном совпадении и ответ на чужой запрос). Теперь шина
+    // вычерпывается в очередь, и выбрасывается ТОЛЬКО то, про что мы
+    // действительно знаем, что оно устарело — события скана. Данные
+    // остаются ждать своего читателя.
     int consecutive_empty = 0;
     for (int iter = 0; iter < 40 && consecutive_empty < 3; iter++) {
-        if (!sdio_f2_read(0, g_event_rx_buf, BRCMF_FIRSTREAD)) { consecutive_empty++; continue; }
-        uint16_t len16 = (uint16_t)(g_event_rx_buf[0] | (g_event_rx_buf[1] << 8));
-        uint16_t chk16 = (uint16_t)(g_event_rx_buf[2] | (g_event_rx_buf[3] << 8));
-        if ((uint16_t)~(len16 ^ chk16) != 0 || len16 < SDPCM_HDRLEN) { consecutive_empty++; continue; }
-        if (len16 > BRCMF_FIRSTREAD) {
-            uint32_t remaining = len16 - BRCMF_FIRSTREAD;
-            uint32_t remaining_padded = (remaining + 3u) & ~3u;
-            if (BRCMF_FIRSTREAD + remaining_padded <= WIFI_EVENT_RX_BUF_CAP) {
-                sdio_f2_read(0, g_event_rx_buf + BRCMF_FIRSTREAD, remaining_padded);
-            }
+        bool fatal = false;
+        if (sdpcm_get_frame(console_ep, (uint8_t)SDPCM_EVENT_CHANNEL, &fatal)) {
+            consecutive_empty = 0; // нашли настоящий кадр — очередь ещё не точно пуста
+            continue;
         }
-        consecutive_empty = 0; // нашли настоящий кадр — очередь ещё не точно пуста
+        if (fatal) break;
+        consecutive_empty++;
     }
-    wifi_vputs(console_ep, "[WIFI][SCAN] step: очередь F2 вычерпана перед завершением скана.\n");
+    // Хвост прошлого скана: эти события уже никому не нужны, иначе они
+    // всплывут при ожидании ack на СЛЕДУЮЩИЙ `wifi scan`.
+    sdpcm_queue_drop_channel((uint8_t)SDPCM_EVENT_CHANNEL);
+    wifi_vputs(console_ep, "[WIFI][SCAN] step: очередь F2 вычерпана перед завершением скана (данные сохранены).\n");
 }
 
 // печатает ЛЮБОЕ событие (не фильтруя по типу), которое видит
@@ -2929,32 +3121,29 @@ static uint32_t wifi_wait_and_dump_any_events(seL4_CPtr console_ep, uint32_t tim
         if (now < next_poll) { seL4_Yield(); continue; }
         next_poll = now + poll_interval_ticks;
 
-        if (!sdio_f2_read(0, g_event_rx_buf, BRCMF_FIRSTREAD)) continue;
-        uint16_t len16 = (uint16_t)(g_event_rx_buf[0] | (g_event_rx_buf[1] << 8));
-        uint16_t chk16 = (uint16_t)(g_event_rx_buf[2] | (g_event_rx_buf[3] << 8));
-        if ((uint16_t)~(len16 ^ chk16) != 0 || len16 < SDPCM_HDRLEN) continue;
-        uint8_t channel = g_event_rx_buf[5] & 0x0F;
-        uint8_t dat_offset = g_event_rx_buf[7];
-        if (channel != SDPCM_EVENT_CHANNEL || dat_offset < SDPCM_HDRLEN || dat_offset > len16) continue;
-        if (len16 > BRCMF_FIRSTREAD) {
-            uint32_t remaining = len16 - BRCMF_FIRSTREAD;
-            uint32_t remaining_padded = (remaining + 3u) & ~3u;
-            if (BRCMF_FIRSTREAD + remaining_padded > WIFI_EVENT_RX_BUF_CAP) continue;
-            if (!sdio_f2_read(0, g_event_rx_buf + BRCMF_FIRSTREAD, remaining_padded)) continue;
+        // issuse.txt №5 — через диспетчер: data-кадры, попавшиеся во время
+        // скана, больше не теряются (прежний код их читал и выбрасывал).
+        {
+            bool fatal = false;
+            if (!sdpcm_get_frame(console_ep, (uint8_t)SDPCM_EVENT_CHANNEL, &fatal)) continue;
         }
+        const uint8_t *fr = g_sdpcm_cur.buf; // дальше разбор по тем же смещениям
+        uint32_t len16 = g_sdpcm_cur.len;
+        uint8_t dat_offset = fr[7];
+        if (dat_offset < SDPCM_HDRLEN || dat_offset > len16) continue;
         uint32_t payload_off = dat_offset;
         uint32_t payload_len = len16 - dat_offset;
         if (payload_len < BCDC_HEADER_LEN) continue;
-        uint8_t bcdc_data_offset = g_event_rx_buf[payload_off + 3];
+        uint8_t bcdc_data_offset = fr[payload_off + 3];
         uint32_t hdr_skip = BCDC_HEADER_LEN + (uint32_t)bcdc_data_offset * 4u;
         if (payload_len < hdr_skip + BRCMF_EVENT_HDR_LEN) continue;
         uint32_t ev = payload_off + hdr_skip;
         uint32_t brcm_off = ev + ETHHDR_LEN;
-        bool oui_ok = (g_event_rx_buf[brcm_off + 5] == 0x00 && g_event_rx_buf[brcm_off + 6] == 0x10 && g_event_rx_buf[brcm_off + 7] == 0x18);
+        bool oui_ok = (fr[brcm_off + 5] == 0x00 && fr[brcm_off + 6] == 0x10 && fr[brcm_off + 7] == 0x18);
         if (!oui_ok) continue;
         uint32_t msg_off = brcm_off + BRCM_ETHHDR_LEN;
-        uint32_t event_type = ((uint32_t)g_event_rx_buf[msg_off+4]<<24)|((uint32_t)g_event_rx_buf[msg_off+5]<<16)|((uint32_t)g_event_rx_buf[msg_off+6]<<8)|(uint32_t)g_event_rx_buf[msg_off+7];
-        uint32_t status = ((uint32_t)g_event_rx_buf[msg_off+8]<<24)|((uint32_t)g_event_rx_buf[msg_off+9]<<16)|((uint32_t)g_event_rx_buf[msg_off+10]<<8)|(uint32_t)g_event_rx_buf[msg_off+11];
+        uint32_t event_type = ((uint32_t)fr[msg_off+4]<<24)|((uint32_t)fr[msg_off+5]<<16)|((uint32_t)fr[msg_off+6]<<8)|(uint32_t)fr[msg_off+7];
+        uint32_t status = ((uint32_t)fr[msg_off+8]<<24)|((uint32_t)fr[msg_off+9]<<16)|((uint32_t)fr[msg_off+10]<<8)|(uint32_t)fr[msg_off+11];
         events_seen++;
         wifi_vputhex32(console_ep, "[WIFI][SCAN] событие: event_type = ", event_type);
         wifi_vputhex32(console_ep, "[WIFI][SCAN]           status     = ", status);
@@ -2962,8 +3151,8 @@ static uint32_t wifi_wait_and_dump_any_events(seL4_CPtr console_ep, uint32_t tim
         if (event_type == BRCMF_E_ESCAN_RESULT) {
             uint32_t escan_off = msg_off + BRCMF_EVENT_MSG_BE_LEN;
             if (escan_off + BRCMF_ESCAN_RESULT_FIXED_LEN <= len16) {
-                uint16_t evt_sync_id = (uint16_t)(g_event_rx_buf[escan_off + BRCMF_ESCAN_RESULT_SYNCID_OFF] |
-                                                   ((uint16_t)g_event_rx_buf[escan_off + BRCMF_ESCAN_RESULT_SYNCID_OFF + 1] << 8));
+                uint16_t evt_sync_id = (uint16_t)(fr[escan_off + BRCMF_ESCAN_RESULT_SYNCID_OFF] |
+                                                   ((uint16_t)fr[escan_off + BRCMF_ESCAN_RESULT_SYNCID_OFF + 1] << 8));
                 if (evt_sync_id != g_escan_sync_id) {
                     // Устаревшее escan-событие — с sync_id ПРЕДЫДУЩЕГО скана (см.
                     // g_escan_sync_id/wifi_escan_start()), недочищенное к моменту
@@ -2978,13 +3167,13 @@ static uint32_t wifi_wait_and_dump_any_events(seL4_CPtr console_ep, uint32_t tim
                     // комментарий выше функции).
                     if (status != BRCMF_E_STATUS_PARTIAL) scan_done = true;
 
-                    uint16_t bss_count = (uint16_t)(g_event_rx_buf[escan_off + BRCMF_ESCAN_RESULT_BSSCOUNT_OFF] |
-                                                     ((uint16_t)g_event_rx_buf[escan_off + BRCMF_ESCAN_RESULT_BSSCOUNT_OFF + 1] << 8));
+                    uint16_t bss_count = (uint16_t)(fr[escan_off + BRCMF_ESCAN_RESULT_BSSCOUNT_OFF] |
+                                                     ((uint16_t)fr[escan_off + BRCMF_ESCAN_RESULT_BSSCOUNT_OFF + 1] << 8));
                     uint32_t bss_off = escan_off + BRCMF_ESCAN_RESULT_FIXED_LEN;
                     if (bss_count >= 1 && bss_off + BRCMF_BSS_INFO_FIXED_LEN <= len16) {
-                        const uint8_t *bssid = g_event_rx_buf + bss_off + BRCMF_BSS_INFO_BSSID_OFF;
+                        const uint8_t *bssid = fr + bss_off + BRCMF_BSS_INFO_BSSID_OFF;
                         if (!wifi_scan_bss_already_seen(bssid)) {
-                            wifi_print_escan_bss(console_ep, g_event_rx_buf, bss_off);
+                            wifi_print_escan_bss(console_ep, fr, bss_off);
                         }
                     }
                 }
@@ -3321,45 +3510,42 @@ static WifiJoinResult wifi_wait_for_join_result(seL4_CPtr console_ep, uint32_t t
         uint64_t now = wifi_read_cntvct();
         if (now >= next_poll) {
             next_poll = now + poll_interval_ticks;
-            if (sdio_f2_read(0, g_event_rx_buf, BRCMF_FIRSTREAD)) {
-                uint16_t len16 = (uint16_t)(g_event_rx_buf[0] | (g_event_rx_buf[1] << 8));
-                uint16_t chk16 = (uint16_t)(g_event_rx_buf[2] | (g_event_rx_buf[3] << 8));
-                bool checksum_ok = (uint16_t)~(len16 ^ chk16) == 0;
-                if (checksum_ok && len16 >= SDPCM_HDRLEN) {
-                    uint8_t channel = g_event_rx_buf[5] & 0x0F;
-                    uint8_t dat_offset = g_event_rx_buf[7];
-                    if (channel == SDPCM_EVENT_CHANNEL && dat_offset >= SDPCM_HDRLEN && dat_offset <= len16) {
-                        if (len16 > BRCMF_FIRSTREAD) {
-                            uint32_t remaining = len16 - BRCMF_FIRSTREAD;
-                            uint32_t remaining_padded = (remaining + 3u) & ~3u;
-                            if (BRCMF_FIRSTREAD + remaining_padded <= WIFI_EVENT_RX_BUF_CAP) {
-                                sdio_f2_read(0, g_event_rx_buf + BRCMF_FIRSTREAD, remaining_padded);
-                            }
-                        }
+            // issuse.txt №5 — через диспетчер. ЭТО ТО САМОЕ МЕСТО, где
+            // прежняя попытка дренировать data-канал ломала connect: она
+            // выдёргивала и выбрасывала EVENT-кадр, которого ждёт этот
+            // цикл. Теперь выбрасывать нечего — кадр чужого канала
+            // придерживается, и ожидание join его не теряет.
+            bool ev_fatal = false;
+            if (sdpcm_get_frame(console_ep, (uint8_t)SDPCM_EVENT_CHANNEL, &ev_fatal)) {
+                const uint8_t *fr = g_sdpcm_cur.buf; // разбор по тем же смещениям
+                uint32_t len16 = g_sdpcm_cur.len;
+                {
+                    uint8_t dat_offset = fr[7];
+                    if (dat_offset >= SDPCM_HDRLEN && dat_offset <= len16) {
                         uint32_t payload_off = dat_offset;
                         uint32_t payload_len = len16 - dat_offset;
                         if (payload_len >= BCDC_HEADER_LEN) {
-                            uint8_t bcdc_data_offset = g_event_rx_buf[payload_off + 3];
+                            uint8_t bcdc_data_offset = fr[payload_off + 3];
                             uint32_t hdr_skip = BCDC_HEADER_LEN + (uint32_t)bcdc_data_offset * 4u;
                             if (payload_len >= hdr_skip + BRCMF_EVENT_HDR_LEN) {
                                 uint32_t ev = payload_off + hdr_skip;
-                                uint16_t eth_proto = (uint16_t)(((uint16_t)g_event_rx_buf[ev + 12] << 8) | g_event_rx_buf[ev + 13]);
+                                uint16_t eth_proto = (uint16_t)(((uint16_t)fr[ev + 12] << 8) | fr[ev + 13]);
                                 uint32_t brcm_off = ev + ETHHDR_LEN;
-                                bool oui_ok = (g_event_rx_buf[brcm_off + 5] == 0x00 &&
-                                               g_event_rx_buf[brcm_off + 6] == 0x10 &&
-                                               g_event_rx_buf[brcm_off + 7] == 0x18);
-                                uint16_t usr_subtype = (uint16_t)(((uint16_t)g_event_rx_buf[brcm_off + 8] << 8) | g_event_rx_buf[brcm_off + 9]);
+                                bool oui_ok = (fr[brcm_off + 5] == 0x00 &&
+                                               fr[brcm_off + 6] == 0x10 &&
+                                               fr[brcm_off + 7] == 0x18);
+                                uint16_t usr_subtype = (uint16_t)(((uint16_t)fr[brcm_off + 8] << 8) | fr[brcm_off + 9]);
                                 if (eth_proto == ETH_P_LINK_CTL && oui_ok && usr_subtype == BCMILCP_BCM_SUBTYPE_EVENT) {
                                     uint32_t msg_off = brcm_off + BRCM_ETHHDR_LEN;
                                     uint32_t event_type =
-                                        ((uint32_t)g_event_rx_buf[msg_off + 4] << 24) | ((uint32_t)g_event_rx_buf[msg_off + 5] << 16) |
-                                        ((uint32_t)g_event_rx_buf[msg_off + 6] << 8)  |  (uint32_t)g_event_rx_buf[msg_off + 7];
+                                        ((uint32_t)fr[msg_off + 4] << 24) | ((uint32_t)fr[msg_off + 5] << 16) |
+                                        ((uint32_t)fr[msg_off + 6] << 8)  |  (uint32_t)fr[msg_off + 7];
                                     uint32_t status =
-                                        ((uint32_t)g_event_rx_buf[msg_off + 8] << 24) | ((uint32_t)g_event_rx_buf[msg_off + 9] << 16) |
-                                        ((uint32_t)g_event_rx_buf[msg_off + 10] << 8) |  (uint32_t)g_event_rx_buf[msg_off + 11];
+                                        ((uint32_t)fr[msg_off + 8] << 24) | ((uint32_t)fr[msg_off + 9] << 16) |
+                                        ((uint32_t)fr[msg_off + 10] << 8) |  (uint32_t)fr[msg_off + 11];
                                     uint32_t reason =
-                                        ((uint32_t)g_event_rx_buf[msg_off + 12] << 24) | ((uint32_t)g_event_rx_buf[msg_off + 13] << 16) |
-                                        ((uint32_t)g_event_rx_buf[msg_off + 14] << 8)  |  (uint32_t)g_event_rx_buf[msg_off + 15];
+                                        ((uint32_t)fr[msg_off + 12] << 24) | ((uint32_t)fr[msg_off + 13] << 16) |
+                                        ((uint32_t)fr[msg_off + 14] << 8)  |  (uint32_t)fr[msg_off + 15];
 
                                     wifi_vputhex32(console_ep, "[WIFI][JOIN] событие: event_type = ", event_type);
                                     wifi_vputhex32(console_ep, "[WIFI][JOIN]           status     = ", status);
@@ -3713,6 +3899,32 @@ int main(int argc, char *argv[]) {
                 // непрочитанным net_driver'ом кадром (глубина очереди 1, тот же
                 // приём, что у TX-mailbox — не блокируем себя, кадр просто
                 // подождёт в буфере прошивки до следующего тика).
+                // issuse.txt №4 — СНАЧАЛА события: разрыв связи важнее
+                // очередного IP-кадра, и узнать о нём надо до того, как
+                // мы отдадим наверх трафик по уже мёртвому линку.
+                // Кадры чужих каналов диспетчер придержит, так что этот
+                // опрос НЕ отбирает данные у цикла ниже (ровно на этом
+                // сломалась прежняя попытка, см. комментарий у №5).
+                if (g_wifi_sdpcm_ok && g_wifi_shm != nullptr) {
+                    for (int attempt = 0; attempt < 4; attempt++) {
+                        bool ev_fatal = false;
+                        if (!sdpcm_get_frame(console_ep, (uint8_t)SDPCM_EVENT_CHANNEL, &ev_fatal)) break;
+                        uint32_t why = 0, ev_type = 0;
+                        if (!wifi_event_is_link_down(g_sdpcm_cur.buf, g_sdpcm_cur.len, &why, &ev_type)) {
+                            wifi_vputhex32(console_ep, "[WIFI][EVT] событие (линк не затронут), event_type = ", ev_type);
+                            continue;
+                        }
+                        // Печатаем БЕЗ verbose: падение линка обязано быть
+                        // видно в обычном логе — иначе пользователь снова
+                        // будет искать причину в таймаутах транспорта.
+                        wifi_vputhex32(console_ep, "[WIFI] связь потеряна, event_type = ", ev_type);
+                        if (*(volatile uint32_t*)(g_wifi_shm + WIFI_SHM_LINK_STATE_OFFSET) != 0) {
+                            sys_puts(console_ep, "[WIFI] линк опущен: точка доступа отключила нас или пропала.\n");
+                        }
+                        *(volatile uint32_t*)(g_wifi_shm + WIFI_SHM_LINK_STATE_OFFSET) = 0;
+                        *(volatile uint32_t*)(g_wifi_shm + WIFI_SHM_LINK_STATE_REASON_OFFSET) = why;
+                    }
+                }
                 if (g_wifi_sdpcm_ok && g_wifi_shm != nullptr) {
                     for (int attempt = 0; attempt < 4; attempt++) {
                         if (*(volatile uint32_t*)(g_wifi_shm + WIFI_SHM_RX_LEN_OFFSET) != 0) break;

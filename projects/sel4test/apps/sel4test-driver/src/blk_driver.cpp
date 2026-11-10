@@ -1063,6 +1063,7 @@ bool hardware_emmc_read_inner(uint32_t sector, uint32_t count, void* buffer) {
     // issuse.txt №66 — "занят, но жив" для watchdog'а, см. комментарий у
     // g_blk_liveness_ntfn выше.
     if (g_blk_liveness_ntfn != 0) seL4_Signal(g_blk_liveness_ntfn);
+    driver_state_io_tick(); // DVFS: идёт реальный обмен с носителем (issuse.txt №59)
     return true;
 }
 
@@ -1110,6 +1111,7 @@ bool hardware_emmc_write_inner(uint32_t sector, uint32_t count, const void* buff
         }
     }
     if (g_blk_liveness_ntfn != 0) seL4_Signal(g_blk_liveness_ntfn);
+    driver_state_io_tick(); // DVFS: идёт реальный обмен с носителем (issuse.txt №59)
     return true;
 }
 
@@ -1273,6 +1275,7 @@ static bool blk_try_card_back(seL4_CPtr console_ep) {
 static inline void blk_vfs_reply(seL4_MessageInfo_t info) {
     seL4_Send(VFS_PENDING_REPLY_SLOT, info);
     seL4_CNode_Delete(SELF_CNODE_SLOT, VFS_PENDING_REPLY_SLOT, 8);
+    driver_state_reply_held(false); // слот снова пуст — спасать некого (см. common.h/DRIVER_STATE_WORD_REPLY_HELD)
 }
 
 // ==========================================
@@ -1545,7 +1548,36 @@ int main(int argc, char *argv[]) {
         // generic_recover_process() в main.cpp). Каждая ветка ниже отвечает
         // через blk_vfs_reply(), а не напрямую seL4_Reply() — иначе капа
         // осталась бы висеть в слоте, никогда не удаляемая.
+        // Признак ставим ДО SaveCaller, а не после. Между двумя строками
+        // окно в одну инструкцию, и перекос выбран сознательно: "признак
+        // есть, капы ещё нет" стоит одной лишней строки в логе, а
+        // обратный порядок ("капа есть, признака нет") стоил бы
+        // НЕСПАСЁННОГО клиента, то есть вечного зависания шелла. Для
+        // механизма спасения быть чуть ретивее — безопасная сторона.
+        driver_state_reply_held(true); // с этой точки root вправе забрать капу и ответить за нас
         seL4_CNode_SaveCaller(SELF_CNODE_SLOT, VFS_PENDING_REPLY_SLOT, 8);
+
+        // issuse.txt №61 — каталог вырос на ПРЕДЫДУЩЕЙ команде. Печатаем
+        // здесь, а не в месте роста: exfat.cpp в консоль не пишет, а
+        // вставлять печать в середину обработки нельзя — она построена на
+        // цепочке if/else if, и вставка её разрывает (на этом я уже один
+        // раз наступил: при взведённом признаке ветка SYS_TOUCH
+        // пропускалась, и клиент не получал ответа вовсе).
+        // Рост редок, задержка на одну команду ничего не меняет. Без этой
+        // строки расхождение "файл создался, но не находится" приходилось
+        // искать по занятому месту в df.
+        // Молчаливой потери данных быть не должно (см. g_exfat_log_write_lost).
+        if (g_exfat_log_write_lost) {
+            g_exfat_log_write_lost = false;
+            sys_puts(console_ep, "[BLK] ВНИМАНИЕ: запись на носитель не дошла (длина файла или хвостовой\n");
+            sys_puts(console_ep, "[BLK]   сектор) — часть записанных данных осталась НЕДОСТУПНОЙ. Занятые\n");
+            sys_puts(console_ep, "[BLK]   ими кластеры НЕ освобождены: целостность ФС важнее. Проверьте носитель.\n");
+        }
+        if (g_exfat_log_dir_grow) {
+            g_exfat_log_dir_grow = false;
+            sys_puthex32(console_ep, "[BLK] каталог вырос, кластеров стало = ", g_exfat_log_dir_grow_clusters);
+            if (g_exfat_log_dir_grow_chain) sys_puts(console_ep, "[BLK]   каталог переведён на FAT-цепочку (вплотную было занято).\n");
+        }
 
         if (cmd == 110) { // SYS_LS
             char path[256]; // issuse.txt №42: exFAT-имя до 255 символов, был 64
@@ -1653,13 +1685,24 @@ int main(int argc, char *argv[]) {
                 continue;
             }
 
-            // ОЧЕНЬ ВАЖНО: Сейчас в SHM (g_shm_vaddr) лежит строковое имя файла,
-            // которое передал Rootserver. Мы обязаны скопировать его себе на стек,
-            // потому что функция exfat_read_file перезапишет SHM бинарными данными ELF-файла!
-            char filename[256]; // issuse.txt №42
-            my_strlcpy(filename, g_shm_vaddr, sizeof(filename));
+            // issuse.txt №60 — MR2 != 0 означает "это загрузчик ELF в root'е,
+            // работай с ЕГО областью". У загрузчика своя строка пути и своя
+            // нагрузка, потому что общие он затирал под работающим клиентом
+            // (живая улика: чтение 162 МБ оборвалось через 11 мс после
+            // `exec`). Длину сообщения проверяем: старый клиент присылает
+            // два слова, и MR2 у него — мусор от предыдущего вызова.
+            bool loader_area = (seL4_MessageInfo_get_length(info) >= 3) && (seL4_GetMR(2) != 0);
+            char*    path_at  = loader_area ? (g_shm_vaddr + LOADER_PATH_OFFSET)    : g_shm_vaddr;
+            char*    data_at  = loader_area ? (g_shm_vaddr + LOADER_PAYLOAD_OFFSET) : (g_shm_vaddr + VFS_PAYLOAD_OFFSET);
+            uint32_t data_max = loader_area ? LOADER_PAYLOAD_MAX : VFS_PAYLOAD_MAX;
 
-            bool success = exfat_read_file(&g_file_system, filename, g_shm_vaddr + VFS_PAYLOAD_OFFSET, offset, &bytes_read, VFS_PAYLOAD_MAX);
+            // ОЧЕНЬ ВАЖНО: Сейчас в SHM лежит строковое имя файла, которое
+            // передал вызывающий. Мы обязаны скопировать его себе на стек,
+            // потому что exfat_read_file перезапишет область бинарными данными!
+            char filename[256]; // issuse.txt №42
+            my_strlcpy(filename, path_at, sizeof(filename));
+
+            bool success = exfat_read_file(&g_file_system, filename, data_at, offset, &bytes_read, data_max);
 
             if (success) {
                 seL4_SetMR(0, 0); // Статус: OK

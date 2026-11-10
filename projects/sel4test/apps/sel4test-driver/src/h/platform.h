@@ -5,17 +5,37 @@
 // видно в списке клиентов роутера.
 constexpr char DHCP_HOSTNAME[] = "SeL4-CrouN";
 
-// PM_WDOG: false отключает АВТОМАТИЧЕСКУЮ аппаратную перезагрузку
-// (timer_driver.cpp кормит watchdog на каждом тике ТОЛЬКО если этот флаг
-// true). Оставлен false
-// пока идёт отладка адаптивного переноса драйверов между ядрами, плата не
-// должна сама уходить в ребут посреди эксперимента/JTAG-сессии. НЕ трогает
-// ручную команду `reboot` (SYS_REBOOT/pm_watchdog_expire_now()) — та
-// продолжает работать независимо от этого флага. Вернуть в true, когда
-// перенос будет hw-подтверждён — это последний рубеж защиты от зависаний,
-// которые не берёт даже JTAG (см. project_psych_ward_os_hw_watchdog в
-// памяти).
-constexpr bool WATCHDOG_AUTO_REBOOT_ENABLED = false;
+// PM_WDOG: аппаратная перезагрузка платы, если cpu0 перестал исполнять код
+// timer_driver'а дольше PM_WDOG_TIMEOUT_MS. Кормится на КАЖДОМ физическом
+// IRQ таймера, только когда этот флаг true. Ручную команду `reboot`
+// (SYS_REBOOT/pm_watchdog_expire_now()) флаг не трогает — она работает
+// всегда.
+//
+// ВКЛЮЧЁН ОБРАТНО 2026-11-08. Был выставлен в false "временно, на время
+// JTAG-диагностики" ещё при разборе issuse.txt №74/в — и так и остался
+// выключенным. Цена этого забытого флага оказалась высокой: КАЖДОЕ
+// зависание по стопору шины (issuse.txt №41, за сутки их было три)
+// требовало физического цикла питания, обрывало сессию и делало
+// невозможными длинные автоматические прогоны — а именно серией прогонов
+// и проверяются перемежающиеся отказы (№42).
+//
+// ПОЧЕМУ ИМЕННО ЭТО ПРАВИЛЬНЫЙ ШАГ, а не очередная попытка устранить сам
+// стопор. Разбор пути вызова (2026-11-08) показал, что стопор устранить
+// изнутри драйвера НЕЛЬЗЯ: update_erdp() пишет в регистр xHCI, следующий
+// Device-доступ (чтение кольца событий в dequeue_event_trb) встаёт в
+// очередь за незавершённой записью, и зависаем мы ВНУТРИ инструкции
+// чтения — до проверки любого программного дедлайна управление не
+// доходит. Значит гарантировать можно не отсутствие стопора, а
+// автоматическое восстановление после него. Ровно для этого PM_WDOG и
+// заводился, и он был hw-подтверждён 2026-08-25.
+//
+// КАК ВЫКЛЮЧИТЬ ДЛЯ JTAG-СЕССИИ: поставить false и пересобрать. С
+// включённым watchdog'ом зависшая плата перезагрузится через
+// PM_WDOG_TIMEOUT_MS (12с), и подключиться к ней отладчиком не успеешь.
+// Выключать стоит только когда у зависания НОВАЯ подпись: механизм
+// issuse.txt №41 уже снят JTAG'ом дважды с совпадающим результатом,
+// третий раз ничего не добавит.
+constexpr bool WATCHDOG_AUTO_REBOOT_ENABLED = true;
 
 // Ядро по умолчанию для usb_driver (main.cpp, spawn_process()).
 // АРХИТЕКТУРНОЕ решение, а не диагностический пин (каким этот же
@@ -128,7 +148,7 @@ constexpr bool LOG_TIMER   = false;
 constexpr bool LOG_BLK     = false;     // blk_driver.cpp: пошаговые дампы регистров EMMC2 при инициализации
 constexpr bool LOG_NET     = false;     // net_driver.cpp — самый свежий/менее обкатанный компонент
 constexpr bool LOG_WIFI    = false;     // wifi_driver.cpp — новые команды (start/stop/scan/connect-lifecycle); включён по умолчанию, т.к. Wi-Fi всё ещё в активной отладке на живом железе
-constexpr bool LOG_USB     = false;     // выключено 2026-09-06 — тема USB закрыта (архив в old/situation.old.txt). Включать только если USB снова начнёт себя вести странно
+constexpr bool LOG_USB     = false;     // выключено обратно 2026-11-08, сравнение путей сделано и причина найдена (issuse.txt №27: осиротевшие C_PORT_RESET/C_BH_PORT_RESET от U-Boot). Включать только если USB снова начнёт себя вести странно — 221 строка на 115200 заметно меняет тайминги, а отказы здесь к ним чувствительны. Именно этот лог и дал причину за одну минуту
 constexpr bool LOG_ROOT    = false;     // main.cpp: "Fetching ELF from disk / ELF loaded successfully! Spawning..." на каждый спавн /sbin-команды (SYS_EXEC/init.conf) — рутинный шум при обычной работе шелла
 
 // --- Известные пути в пользовательской FAT-файловой системе. ВСЕГДА
@@ -472,6 +492,20 @@ constexpr uint32_t  PCIE_RGR1_SW_INIT_1_INIT_GENERIC_MASK = 0x2u;
 // отдельная физическая страница не нужна, только смещение внутри неё.
 constexpr uintptr_t PCIE_MISC_HARD_PCIE_HARD_DEBUG_OFFSET = 0x204ULL; // относительно PLAT_PCIE_RC_MISC_PADDR (физически 0xfd504204)
 constexpr uint32_t  PCIE_MISC_HARD_PCIE_HARD_DEBUG_SERDES_IDDQ_MASK = (1u << 27);
+// Управление CLKREQ# живёт в этом же регистре (биты 1 и 21). Констант
+// под них здесь БОЛЬШЕ НЕТ, и это осознанно — чтобы через полгода никто
+// не завёл эту тему заново с нуля:
+//   * 2026-09-12 мы пробовали снять бит CLKREQ у моста в надежде вылечить
+//     стопор PCIe — стало ХУЖЕ, зависание приходило сразу после загрузки;
+//     откачено;
+//   * тогда же живое чтение конфигурации ОБОИХ концов линка показало, что
+//     ASPM и подсостояния L1 и так выключены (VL805 Link Control = 0x40,
+//     мост = 0x0, L1SS разрешения = 0) — выключать было нечего, гипотеза
+//     "линк уснул и не проснулся" закрыта;
+//   * настоящая причина стопора оказалась другой, см. issuse.txt №9.
+// Фактическое состояние печатает на холодной загрузке
+// pcie_report_aspm_both_ends() в main.cpp — если L1SS когда-нибудь
+// окажется включённым, это будет видно в логе сразу.
 
 // PCIE_MISC_PCIE_STATUS (offset 0x68 относительно PLAT_PCIE_RC_MISC_PADDR,
 // физически 0xfd504068) — уже читается usb_driver.cpp напрямую по числовому
@@ -673,6 +707,11 @@ constexpr uintptr_t PLAT_PCIE_RC_TYPE1_ROOT_VADDR = 0x200022000ULL; // issuse.tx
 // ВНИМАНИЕ (см. project_psych_ward_os_shm_alignment в памяти): страница
 // Device-памяти требует ЕСТЕСТВЕННОГО выравнивания доступа — слоты по 64
 // байта, слово состояния всегда 8-байтово выровнено.
+// Окно регистров I2C1 в адресном пространстве gpio_driver. Лежит в том
+// же 2MB-регионе, что PLAT_GPIO_VADDR/PLAT_EMMC_VADDR и прочие — значит
+// отдельная иерархия PUD/PD/PT для него не нужна (см. spawn_process()).
+constexpr uintptr_t PLAT_I2C1_VADDR = 0x200024000ULL;
+
 constexpr uintptr_t PLAT_DRIVER_STATE_ROOT_VADDR = 0x200023000ULL; // root-side, следующая свободная страница за PLAT_PCIE_RC_TYPE1_ROOT_VADDR
 constexpr uintptr_t PLAT_DRIVER_STATE_VADDR      = 0x200030000ULL; // drivers 1-5 (uart/timer/blk/net/wifi) — внутри той же 2MB-иерархии drv_pud/pd/pt, что PLAT_UART_VADDR и соседи
 
@@ -906,6 +945,11 @@ constexpr uint32_t MBOX_TAG_SET_CLOCK_RATE     = 0x00038002;
 constexpr uint32_t MBOX_TAG_GET_MIN_CLOCK_RATE = 0x00030007;
 constexpr uint32_t MBOX_TAG_GET_MAX_CLOCK_RATE = 0x00030004;
 constexpr uint32_t MBOX_CLOCK_ID_ARM           = 3; // см. firmware wiki: "0x000000003: ARM"
+// CORE (0x4 по той же таблице firmware wiki) — именно от него тактуется
+// BSC/I2C: в дереве устройств у узла i2c clocks = <&clocks
+// BCM2835_CLOCK_VPU>, а VPU и есть core clock. Нужен для делителя I2C,
+// см. I2C_DEFAULT_HZ.
+constexpr uint32_t MBOX_CLOCK_ID_CORE          = 4;
 // ВАЖНО (см. официальную вики-документацию): GET_CLOCK_RATE (0x00030002)
 // отдаёт "next enable rate" — т.е. может быть ПРОСТО эхом последнего
 // SET_CLOCK_RATE, даже если тактирование физически не работает. Реальную
@@ -1764,6 +1808,15 @@ constexpr uint32_t WIFI_LINK_REASON_STARTUP_RESET  = 1; // защитный сб
 constexpr uint32_t WIFI_LINK_REASON_CONNECT_OK     = 2; // успешный WIFI_CMD_CONNECT
 constexpr uint32_t WIFI_LINK_REASON_CONNECT_FAIL   = 3; // неуспешный WIFI_CMD_CONNECT
 constexpr uint32_t WIFI_LINK_REASON_SYS_STOP_WIFI  = 4; // ручной "wifi stop" (main.cpp)
+// issuse.txt №4 — разрыв связи, замеченный ПОСЛЕ успешного connect.
+// Раньше таких причин не существовало вовсе: deauth/disassoc разбирались
+// только внутри ожидания join, то есть состояние "подключено" оставалось
+// навсегда, даже если точку доступа унесли. Теперь event-канал читается в
+// heartbeat-тике (через диспетчер кадров, см. wifi_driver.cpp), и линк
+// честно опускается.
+constexpr uint32_t WIFI_LINK_REASON_DEAUTH         = 5; // точка доступа отключила нас (BRCMF_E_DEAUTH/_IND)
+constexpr uint32_t WIFI_LINK_REASON_DISASSOC       = 6; // разассоциация (BRCMF_E_DISASSOC/_IND)
+constexpr uint32_t WIFI_LINK_REASON_LINK_DOWN      = 7; // BRCMF_E_LINK с флагом "линк опущен"
 
 // TX/RX-мейлбокс + канарейка — своя страница (24576-28671), RW для net_driver
 // И wifi_driver (двусторонний обмен, см. комментарий выше).
@@ -1857,7 +1910,30 @@ constexpr int SHM_VFS_PAYLOAD_PAGES = 64;  // 256 КБ полезной нагр
 // (issuse.txt №6), но без второго кольца TRB на поток и без асинхронного
 // владения буфером.
 constexpr int SHM_STAGING_PAGES     = 0;   // см. блок выше — области упразднены
-constexpr int SHM_TOTAL_PAGES = SHM_DYNAMIC_FIRST_PAGE + SHM_VFS_PAYLOAD_PAGES + 2 * SHM_STAGING_PAGES;
+
+// issuse.txt №60 — СВОЯ ОБЛАСТЬ У ЗАГРУЗЧИКА ELF В ROOT'Е.
+// НАЙДЕНО НА ЖЕЛЕЗЕ 2026-11-08: путь к файлу для SYS_READ_FILE лежал в
+// ОБЩЕЙ странице 0, одной на всех. `exec` заставлял root читать ELF с
+// диска через ту же страницу, причём глобальный VFS-мьютекс root не брал
+// — путь работающего клиента затирался, драйвер копировал себе
+// испорченное имя, не находил файл и честно возвращал -1. Живая улика:
+// hashtest читал 162 МБ, стенд послал `exec logtest`, и ЧЕРЕЗ 11 МС
+// чтение оборвалось.
+// Почему не "root берёт тот же мьютекс": тогда любой повисший клиент VFS
+// заблокировал бы запуск ЛЮБОГО процесса — включая восстановление
+// драйверов сторожем. Лечение не должно уметь висеть.
+// Та же гонка была и на области нагрузки: драйвер пишет туда ответ,
+// клиент копирует к себе ПОСЛЕ ответа, и вклинившееся чтение root'а
+// успевало подменить байты между этими двумя моментами. Поэтому у
+// загрузчика своя не только строка пути, но и своя нагрузка.
+// 16 страниц (64 КБ), а не 64: загрузчик читает чанками, а каждая
+// страница — это ещё один seL4_ARM_Page_Map на спавн процесса и ещё
+// один CleanInvalidate в flush. Выдаётся только root'у (он мапит всю
+// SHM сам) и двум файловым драйверам, см. shm_page_allowed_for_role().
+constexpr int SHM_LOADER_PAGES = 16;
+
+constexpr int SHM_TOTAL_PAGES = SHM_DYNAMIC_FIRST_PAGE + SHM_VFS_PAYLOAD_PAGES + 2 * SHM_STAGING_PAGES
+                                + SHM_LOADER_PAGES;
 
 // Полезная нагрузка VFS. Раньше данные лежали в странице 0 со смещения 128,
 // то есть делили страницу с путём И с GENET TX-staging (0x280) — из-за
@@ -1872,6 +1948,14 @@ constexpr uint32_t VFS_PAYLOAD_MAX    = (uint32_t)SHM_VFS_PAYLOAD_PAGES * 4096;
 constexpr int SHM_PAGE_VFS_PAYLOAD_FIRST = SHM_DYNAMIC_FIRST_PAGE;
 constexpr int SHM_PAGE_BLK_STAGING_FIRST = SHM_PAGE_VFS_PAYLOAD_FIRST + SHM_VFS_PAYLOAD_PAGES;
 constexpr int SHM_PAGE_USB_STAGING_FIRST = SHM_PAGE_BLK_STAGING_FIRST + SHM_STAGING_PAGES;
+// issuse.txt №60 — область загрузчика ELF: первая страница под строку
+// пути, остальные под нагрузку. Смещения в байтах от начала SHM.
+constexpr int SHM_PAGE_LOADER_FIRST      = SHM_PAGE_USB_STAGING_FIRST + SHM_STAGING_PAGES;
+constexpr uint32_t LOADER_PATH_OFFSET    = (uint32_t)SHM_PAGE_LOADER_FIRST * 4096;
+constexpr uint32_t LOADER_PAYLOAD_OFFSET = LOADER_PATH_OFFSET + 4096;
+constexpr uint32_t LOADER_PAYLOAD_MAX    = (uint32_t)(SHM_LOADER_PAGES - 1) * 4096;
+static_assert(SHM_PAGE_LOADER_FIRST + SHM_LOADER_PAGES == SHM_TOTAL_PAGES,
+              "область загрузчика обязана быть последней и целиком внутри SHM");
 
 // Staging-области драйверов упразднены — см. SHM_STAGING_PAGES выше.
 // Константы адресов удалены намеренно: пока они существовали, их можно было
@@ -1910,8 +1994,16 @@ constexpr uint32_t BRCMF_E_AUTH         = 3;
 constexpr uint32_t BRCMF_E_DEAUTH       = 5;
 constexpr uint32_t BRCMF_E_DEAUTH_IND   = 6;
 constexpr uint32_t BRCMF_E_ASSOC_IND    = 8;
+constexpr uint32_t BRCMF_E_DISASSOC     = 11; // issuse.txt №4 — свой код, не только _IND
 constexpr uint32_t BRCMF_E_DISASSOC_IND = 12;
 constexpr uint32_t BRCMF_E_LINK         = 16;
+// issuse.txt №4 — у BRCMF_E_LINK направление лежит В ФЛАГАХ события, а не
+// в status: бит BRCMF_EVENT_MSG_LINK означает "линк поднят", его отсутствие
+// — "опущен" (эталон: brcmf_is_linkup/brcmf_is_linkdown в cfg80211.c).
+// Поле flags у event_msg — be16 по смещению 2 от начала сообщения.
+// Само значение бита (BRCMF_EVENT_MSG_LINK) уже объявлено ниже, вместе с
+// кодами статусов — здесь только смещение поля флагов.
+constexpr uint32_t BRCMF_EVENT_MSG_FLAGS_OFF = 2;
 constexpr uint32_t BRCMF_E_PSK_SUP      = 46;
 constexpr uint32_t BRCMF_E_ESCAN_RESULT = 69; // диагностика: "видит ли прошивка вообще что-то в эфире" независимо от join
 constexpr uint32_t BRCMF_E_IF           = 54; // fweh.h — единственный бит, который эталон явно включает в event_msgs в brcmf_c_preinit_dcmds()
@@ -2150,9 +2242,98 @@ constexpr int        RPI4_WIFI_SDIO_IRQ  = 158;                         // DT SP
 
 // --- GPIO (общее управление пинами, для периферии сверх UART/сети/диска) ---
 constexpr uintptr_t RPI4_GPIO_PADDR = 0xfe200000ULL;                    // DT /soc/gpio@7e200000, "brcm,bcm2711-gpio"
-constexpr uintptr_t RPI4_GPIO_SIZE  = 0xb4ULL;
+// DT объявляет окно 0xb4, и это ЗАНИЖЕНО: регистры выбора подтяжки
+// BCM2711 (GPIO_PUP_PDN_CNTRL_REG0..3) лежат по 0xe4..0xf0, то есть ЗА
+// границей из DT. Эталон (ядро Linux, drivers/pinctrl/bcm/pinctrl-bcm2835.c,
+// GP_GPIO_PUP_PDN_CNTRL_REG0 = 0xe4) их использует, и на RPi4 иначе
+// подтяжку не настроить вообще: старая пара GPPUD/GPPUDCLK (0x94/0x98)
+// от BCM2835 на этом чипе НЕ РАБОТАЕТ. Фрейм всё равно страничный (4 КБ),
+// так что физически доступ был и раньше — здесь просто перестаём врать
+// константой.
+constexpr uintptr_t RPI4_GPIO_SIZE  = 0xf4ULL;
 constexpr int        RPI4_GPIO_IRQ_BANK0 = 145;                         // DT SPI 0x71=113 -> GIC 113+32
 constexpr int        RPI4_GPIO_IRQ_BANK1 = 146;                         // DT SPI 0x72=114 -> GIC 114+32
+
+// Полная раскладка регистров GPIO. Смещения и формулы — из эталона
+// (pinctrl-bcm2835.c): FSEL_REG(p) = GPFSEL0 + (p/10)*4, FSEL_SHIFT(p) =
+// (p%10)*3; у SET/CLR/LEV по одному биту на пин, банк = p/32.
+// h/gpio.h трогать не стали: он остаётся узким inline-модулем под ACT LED
+// для blk_driver, а общее управление пинами живёт в gpio_driver.
+constexpr uintptr_t GPIO_REG_GPFSEL0 = 0x00;
+constexpr uintptr_t GPIO_REG_GPSET0  = 0x1c;
+constexpr uintptr_t GPIO_REG_GPCLR0  = 0x28;
+constexpr uintptr_t GPIO_REG_GPLEV0  = 0x34;
+constexpr uintptr_t GPIO_REG_PUP_PDN0 = 0xe4; // 2 бита на пин, 16 пинов в регистре
+// Значения поля выбора функции (3 бита). Численные значения — из
+// include/dt-bindings/pinctrl/bcm2835.h, не придуманы: ALT0 это 4, а не 0.
+constexpr uint32_t GPIO_FSEL_INPUT  = 0;
+constexpr uint32_t GPIO_FSEL_OUTPUT = 1;
+constexpr uint32_t GPIO_FSEL_ALT5   = 2;
+constexpr uint32_t GPIO_FSEL_ALT4   = 3;
+constexpr uint32_t GPIO_FSEL_ALT0   = 4;
+constexpr uint32_t GPIO_FSEL_ALT1   = 5;
+constexpr uint32_t GPIO_FSEL_ALT2   = 6;
+constexpr uint32_t GPIO_FSEL_ALT3   = 7;
+// Подтяжка, кодировка BCM2711 (BCM2711_PULL_* в эталоне). ВНИМАНИЕ: она
+// НЕ совпадает с кодировкой свойства brcm,pull из дерева устройств, где
+// 1=down, 2=up — там исторические значения BCM2835. Здесь железные.
+constexpr uint32_t GPIO_PULL_NONE = 0;
+constexpr uint32_t GPIO_PULL_UP   = 1;
+constexpr uint32_t GPIO_PULL_DOWN = 2;
+constexpr int RPI4_GPIO_PIN_COUNT = 58; // GPIO0..57 (три банка по DT, реально разведено 0..57)
+
+// --- I2C (BSC) — шина на 40-пиновой колодке ---
+// Это i2c1 из DT: /soc/i2c@7e804000, "brcm,bcm2835-i2c". Трансляция
+// адресов у soc в bcm2711.dtsi — ranges = <0x7e000000 0x0 0xfe000000
+// 0x01800000>, то есть 0x7e804000 -> 0xfe804000.
+// Разведён на GPIO2 (SDA1) и GPIO3 (SCL1) в режиме ALT0 — узел
+// i2c1_gpio2 в bcm283x.dtsi: brcm,pins = <2 3>, function = ALT0. Это
+// физические контакты 3 и 5 колодки.
+constexpr uintptr_t RPI4_I2C1_PADDR = 0xfe804000ULL;
+constexpr uintptr_t RPI4_I2C1_SIZE  = 0x1000ULL; // reg = <0x7e804000 0x1000> по DT
+constexpr int RPI4_I2C1_SDA_PIN = 2;
+constexpr int RPI4_I2C1_SCL_PIN = 3;
+
+// Регистры BSC. Смещения и биты — из эталона (ядро Linux,
+// drivers/i2c/busses/i2c-bcm2835.c), не из памяти.
+constexpr uintptr_t I2C_REG_C    = 0x00; // Control
+constexpr uintptr_t I2C_REG_S    = 0x04; // Status
+constexpr uintptr_t I2C_REG_DLEN = 0x08; // Data Length
+constexpr uintptr_t I2C_REG_A    = 0x0c; // Slave Address
+constexpr uintptr_t I2C_REG_FIFO = 0x10; // FIFO
+constexpr uintptr_t I2C_REG_DIV  = 0x14; // Clock Divider
+constexpr uintptr_t I2C_REG_DEL  = 0x18; // Data Delay (FEDL<<16 | REDL)
+constexpr uintptr_t I2C_REG_CLKT = 0x1c; // Clock Stretch Timeout
+
+constexpr uint32_t I2C_C_READ  = (1u << 0);
+constexpr uint32_t I2C_C_CLEAR = (1u << 4);  // поле очистки FIFO — биты 4 и 5 делают одно и то же
+constexpr uint32_t I2C_C_ST    = (1u << 7);  // Start Transfer
+constexpr uint32_t I2C_C_INTD  = (1u << 8);
+constexpr uint32_t I2C_C_INTT  = (1u << 9);
+constexpr uint32_t I2C_C_INTR  = (1u << 10);
+constexpr uint32_t I2C_C_I2CEN = (1u << 15);
+
+constexpr uint32_t I2C_S_TA   = (1u << 0); // Transfer Active
+constexpr uint32_t I2C_S_DONE = (1u << 1);
+constexpr uint32_t I2C_S_TXW  = (1u << 2); // FIFO просит записи
+constexpr uint32_t I2C_S_RXR  = (1u << 3); // FIFO просит чтения
+constexpr uint32_t I2C_S_TXD  = (1u << 4); // в FIFO есть место
+constexpr uint32_t I2C_S_RXD  = (1u << 5); // в FIFO есть данные
+constexpr uint32_t I2C_S_TXE  = (1u << 6);
+constexpr uint32_t I2C_S_RXF  = (1u << 7);
+constexpr uint32_t I2C_S_ERR  = (1u << 8); // устройство не подтвердило адрес (NACK)
+constexpr uint32_t I2C_S_CLKT = (1u << 9); // слейв растянул такт дольше таймаута
+
+// Частота шины по умолчанию. 100 кГц — скорость, которую обязаны держать
+// все устройства I2C; быстрее (400 кГц) умеют не все, и выбор остаётся
+// за пользователем через команду шелла.
+constexpr uint32_t I2C_DEFAULT_HZ = 100000;
+// Запасное значение тактовой частоты ядра, если спросить прошивку не
+// удалось. 250 МГц — номинал core clock на RPi4; это ЕДИНСТВЕННОЕ место,
+// где мы её предполагаем, и только как запасной путь: нормальный путь —
+// SYS_GET_CLOCK_RATE у timer_driver (владельца mailbox'а), см.
+// MBOX_CLOCK_ID_CORE.
+constexpr uint32_t I2C_FALLBACK_CORE_HZ = 250000000;
 
 // --- HDMI (видеовывод — сейчас не нужен, ОС работает через serial) ---
 constexpr uintptr_t RPI4_HDMI0_PADDR = 0xfef00700ULL;                   // DT /soc/hdmi@7ef00700, "brcm,bcm2711-hdmi0" (первый из неск. sub-reg: hdmi/dvp/phy/rm/packet/metadata/csc/cec/hd/intr2)

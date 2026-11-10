@@ -37,6 +37,114 @@ static bool mem_eq(const void* a, const void* b, int n) {
 }
 static inline char ascii_upcase(char c) { return (c >= 'a' && c <= 'z') ? (char)(c - 32) : c; }
 
+// ============================================================================
+// === ИМЕНА: UTF-16 НА ДИСКЕ, UTF-8 В ПАМЯТИ (issuse.txt №39) ===
+// ============================================================================
+// Раньше имя декодировалось как Latin-1: код > 0xFF заменялся на '?', и
+// каталог с кириллицей показывался как "?????". Хуже того, разные имена
+// схлопывались в одну '?'-строку, поэтому такие записи приходилось вообще
+// исключать из сопоставления (has_lossy_chars) — то есть файл с не-ASCII
+// именем нельзя было ни показать, ни открыть, ни удалить.
+// Теперь обе стороны честные: на диске exFAT хранит UTF-16LE, в памяти мы
+// держим UTF-8. Сопоставление имён — побайтное по UTF-8 (регистр
+// складывается только для ASCII, как и раньше: таблицы upcase тома мы не
+// читаем, и это записано в комментарии у exfat_dir_scan).
+// ГРАНИЦА, КОТОРУЮ ДЕРЖИМ ЧЕСТНО: буферы имён по всему проекту — 256 байт,
+// а 255 UTF-16-юнитов в UTF-8 могут занять до 765 байт. Поэтому имя, чья
+// UTF-8-форма не влезает в 255 байт, считается непредставимым: при чтении
+// помечается has_lossy_chars (в сопоставлении не участвует, но в ls
+// виден), при создании — честный отказ. Для латиницы это ровно прежние
+// 255 символов, для кириллицы — 127, для CJK — 85.
+// Рост каталога (issuse.txt №61) — событие редкое, но если оно случилось,
+// это обязано быть видно в логе драйвера. Сам exfat.cpp в консоль не
+// пишет (у него нет console_ep), поэтому выставляем признак, а печатает
+// его драйвер после завершения операции.
+bool     g_exfat_log_dir_grow = false;
+uint32_t g_exfat_log_dir_grow_clusters = 0;
+bool     g_exfat_log_dir_grow_chain = false;
+// ЗАПИСЬ НА НОСИТЕЛЬ НЕ ДОШЛА, и потеря НЕ ВОССТАНОВИМА. Взводится там,
+// где отказ записи раньше проглатывался молча: отложенная длина файла
+// (file_loc_invalidate) и хвостовой сектор (tail_cache_flush). В обоих
+// случаях часть уже записанных данных остаётся недоступной. Печатает
+// драйвер — у exfat.cpp нет console_ep.
+bool     g_exfat_log_write_lost = false;
+
+constexpr int EXFAT_NAME_MAX_BYTES = 255;  // UTF-8, без нуля
+constexpr int EXFAT_NAME_MAX_UNITS = 255;  // UTF-16, предел самой спеки
+
+// Один код-поинт в UTF-8. Возвращает число байт или 0, если не влезает.
+static int utf8_put(uint32_t cp, char* out, int space) {
+    if (cp < 0x80)        { if (space < 1) return 0; out[0] = (char)cp; return 1; }
+    if (cp < 0x800)       { if (space < 2) return 0;
+                            out[0] = (char)(0xC0 | (cp >> 6));
+                            out[1] = (char)(0x80 | (cp & 0x3F)); return 2; }
+    if (cp < 0x10000)     { if (space < 3) return 0;
+                            out[0] = (char)(0xE0 | (cp >> 12));
+                            out[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+                            out[2] = (char)(0x80 | (cp & 0x3F)); return 3; }
+    if (cp <= 0x10FFFF)   { if (space < 4) return 0;
+                            out[0] = (char)(0xF0 | (cp >> 18));
+                            out[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+                            out[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
+                            out[3] = (char)(0x80 | (cp & 0x3F)); return 4; }
+    return 0;
+}
+
+// UTF-16LE-юниты -> UTF-8. Суррогатные пары склеиваются; одинокий суррогат
+// (битое имя) заменяется на U+FFFD, и это честно считается потерей.
+// Возвращает число байт, или -1 если не влезло в out_max.
+static int utf16_to_utf8(const uint16_t* units, int n, char* out, int out_max, bool* lossy) {
+    int off = 0;
+    for (int i = 0; i < n; i++) {
+        uint32_t cp = units[i];
+        if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < n && units[i + 1] >= 0xDC00 && units[i + 1] <= 0xDFFF) {
+            cp = 0x10000u + ((cp - 0xD800u) << 10) + (units[i + 1] - 0xDC00u);
+            i++;
+        } else if (cp >= 0xD800 && cp <= 0xDFFF) {
+            cp = 0xFFFDu;
+            if (lossy) *lossy = true;
+        }
+        int k = utf8_put(cp, out + off, out_max - off);
+        if (k == 0) return -1;
+        off += k;
+    }
+    out[off] = '\0';
+    return off;
+}
+
+// UTF-8 -> UTF-16LE-юниты. Возвращает число юнитов, или -1 при битой
+// последовательности / переполнении. Отказ здесь означает "такое имя мы
+// создавать не станем", а не молчаливую порчу.
+static int utf8_to_utf16(const char* s, uint16_t* units, int max_units) {
+    int n = 0;
+    const unsigned char* p = (const unsigned char*)s;
+    while (*p) {
+        uint32_t cp; int need;
+        if      (*p < 0x80)        { cp = *p;        need = 0; }
+        else if ((*p & 0xE0) == 0xC0) { cp = *p & 0x1Fu; need = 1; }
+        else if ((*p & 0xF0) == 0xE0) { cp = *p & 0x0Fu; need = 2; }
+        else if ((*p & 0xF8) == 0xF0) { cp = *p & 0x07u; need = 3; }
+        else return -1; // продолжающий байт на месте ведущего
+        p++;
+        for (int k = 0; k < need; k++) {
+            if ((*p & 0xC0) != 0x80) return -1;
+            cp = (cp << 6) | (uint32_t)(*p & 0x3F);
+            p++;
+        }
+        if (cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) return -1;
+        if (cp >= 0x10000) {
+            if (n + 2 > max_units) return -1;
+            cp -= 0x10000u;
+            units[n++] = (uint16_t)(0xD800u + (cp >> 10));
+            units[n++] = (uint16_t)(0xDC00u + (cp & 0x3FFu));
+        } else {
+            if (n + 1 > max_units) return -1;
+            units[n++] = (uint16_t)cp;
+        }
+    }
+    return n;
+}
+
 // Драйвер жёстко требует 512-байтные логические секторы (см. exfat_init) —
 // все остальные вычисления в файле опираются на эту константу напрямую,
 // вместо отдельного поля в EXFAT_Instance.
@@ -355,13 +463,14 @@ struct ExfatDirEntry {
     bool end_of_dir;
     char name[256];
     int name_len;
-    // issuse.txt №41: true, если хотя бы один код UTF-16 имени был вне
-    // Latin-1 (>0xFF) и заменён на '?' при декодировании — см.
-    // exfat_next_dir_entry(). Такое имя НЕЛЬЗЯ использовать для поиска
-    // совпадения (exfat_dir_scan) — разные исходные Unicode-имена могут
-    // схлопнуться в одинаковую '?'-строку, что раньше приводило к тому,
-    // что cat/rm/mv по такому "коллизионному" имени могли попасть не в
-    // тот файл. ls всё равно показывает такие имена (as-is, с '?').
+    // issuse.txt №39/№41: true, только если имя НЕ ПРЕДСТАВИМО у нас
+    // честно — его UTF-8-форма длиннее 255 байт, либо в UTF-16 попался
+    // одинокий суррогат (битая запись). Обычные не-ASCII имена теперь
+    // переводятся в UTF-8 полностью и в сопоставлении участвуют наравне с
+    // латиницей: '?'-замены, из-за которой разные имена схлопывались в
+    // одну строку и cat/rm/mv могли попасть не в тот файл, больше нет.
+    // Непредставимое имя ls всё равно показывает (урезанным), но поиск по
+    // нему не ведётся — см. exfat_dir_scan().
     bool has_lossy_chars;
     bool is_dir;
     // Полные атрибуты записи 0x85, а не только признак каталога. Нужны,
@@ -430,24 +539,46 @@ static bool exfat_next_dir_entry(DirCursor* cur, ExfatDirEntry* out) {
         // (corrupted — пропускаем только этот набор, каталог не кончился).
         bool exhausted = false;
         bool corrupted = false;
+        // issuse.txt №39 — юниты UTF-16 собираем ЦЕЛИКОМ и только потом
+        // переводим в UTF-8: суррогатная пара может лечь на границу двух
+        // записей 0xC1, и побайтный перевод на лету её бы разорвал.
+        uint16_t u16[EXFAT_NAME_MAX_UNITS];
+        int u16n = 0;
         for (int k = 0; k < remaining_name_entries; k++) {
             if (!dir_cursor_advance(cur)) { exhausted = true; break; }
             uint8_t* ne = dir_cursor_current(cur);
             if (!ne) { exhausted = true; break; }
             if (ne[0] != 0xC1) { corrupted = true; break; }
-            for (int ci = 0; ci < 15 && name_len_out < (int)name_length && name_len_out < 255; ci++) {
+            for (int ci = 0; ci < 15 && u16n < (int)name_length && u16n < EXFAT_NAME_MAX_UNITS; ci++) {
                 uint16_t code = (uint16_t)(ne[2 + ci * 2] | (ne[2 + ci * 2 + 1] << 8));
-                // ASCII-only проект (см. issuse.txt/ROADMAP.md) — код за пределами
-                // Latin-1 заменяем на '?' вместо падения; на практике не встречается.
-                if (code != 0 && code <= 0xFF) {
-                    out->name[name_len_out++] = (char)code;
-                } else {
-                    out->name[name_len_out++] = '?';
-                    out->has_lossy_chars = true; // issuse.txt №41 — это имя нельзя использовать для сопоставления
-                }
+                if (code == 0) continue; // хвостовое заполнение записи нулями
+                u16[u16n++] = code;
             }
         }
-        out->name[name_len_out] = '\0';
+        {
+            bool lossy = false;
+            int bytes = utf16_to_utf8(u16, u16n, out->name, EXFAT_NAME_MAX_BYTES, &lossy);
+            if (bytes < 0) {
+                // UTF-8-форма не влезает в наши 255 байт. Имя показываем
+                // урезанным, но в сопоставлении не участвуем — иначе
+                // рискуем попасть не в тот файл (та же причина, что была у
+                // '?'-замены).
+                int fit = 0;
+                for (int i = 0; i < u16n; i++) {
+                    char tmp[4];
+                    int k2 = utf8_put(u16[i], tmp, 4);
+                    if (k2 == 0 || fit + k2 > EXFAT_NAME_MAX_BYTES) break;
+                    for (int q = 0; q < k2; q++) out->name[fit + q] = tmp[q];
+                    fit += k2;
+                }
+                out->name[fit] = '\0';
+                name_len_out = fit;
+                out->has_lossy_chars = true;
+            } else {
+                name_len_out = bytes;
+                out->has_lossy_chars = lossy; // одинокий суррогат = битое имя
+            }
+        }
         out->name_len = name_len_out;
 
         if (exhausted) { out->end_of_dir = true; return false; }
@@ -639,7 +770,20 @@ static bool tail_cache_flush(void) {
     if (!g_tail.dirty || g_tail.fs == nullptr) { g_tail.dirty = false; return true; }
     g_exfat_io_tag = EXFAT_IO_STREAM_WRITE;
     bool ok = g_tail.fs->write_blocks(g_tail.sector, 1, g_tail.buf);
-    g_tail.dirty = false; // при отказе повторять нечем: сектор уже не наш
+    if (!ok) {
+        // НАЙДЕНО АУДИТОМ 2026-11-09, тот же класс, что у отложенной длины
+        // (см. file_loc_invalidate): прежний код снимал dirty и возвращал
+        // false с объяснением "повторять нечем: сектор уже не наш". Это
+        // неверно — и буфер, и номер сектора на месте, повторить можно, —
+        // а главное, почти все вызывающие результат игнорируют, то есть
+        // последняя запись в файл терялась МОЛЧА.
+        // Один повтор: отказ записи одного сектора часто разовый
+        // (переходный сбой шины), а два подряд уже говорят о носителе.
+        g_exfat_io_tag = EXFAT_IO_STREAM_WRITE;
+        ok = g_tail.fs->write_blocks(g_tail.sector, 1, g_tail.buf);
+        if (!ok) g_exfat_log_write_lost = true; // молчать нельзя, печатает драйвер
+    }
+    g_tail.dirty = false; // держать грязный буфер дальше нельзя: он относится к ЭТОМУ файлу
     return ok;
 }
 
@@ -669,8 +813,29 @@ static void file_loc_invalidate(void) {
     // Порядок обязателен: длина сначала уезжает на диск, и только потом
     // хвост возвращается в битмап. Наоборот — освободить кластеры, в
     // которых лежат ещё не учтённые записью каталога данные.
-    file_loc_flush_entry();
-    file_loc_release_reserve();
+    //
+    // НАЙДЕНО АУДИТОМ 2026-11-09 — РЕЗУЛЬТАТ СБРОСА ИГНОРИРОВАЛСЯ, и это
+    // была молчаливая потеря данных. file_loc_flush_entry() намеренно НЕ
+    // снимает entry_dirty при отказе записи ("чтобы следующая точка
+    // сброса попробовала снова" — её собственный комментарий), но здесь
+    // сразу после неё стояло g_file_loc.valid = false, а flush_entry
+    // выходит немедленно при !valid. То есть следующей попытки не
+    // случалось НИКОГДА: длина оставалась на диске старой, а
+    // file_loc_release_reserve() ниже освобождал хвост по НОВОЙ длине из
+    // кэша — то есть возвращал в битмап кластеры, в которых уже лежат
+    // данные. Пользователь не узнавал об этом ничего.
+    bool length_lost = !file_loc_flush_entry();
+    if (length_lost) {
+        // Резерв НЕ освобождаем: в хвосте лежат данные, которые запись
+        // каталога не учла, и отдать эти кластеры другому файлу значит
+        // испортить ФС. Лишние занятые кластеры безопасны — обратная
+        // ошибка нет.
+        g_exfat_log_write_lost = true;
+    } else {
+        file_loc_release_reserve();
+    }
+    // valid гасим в ЛЮБОМ случае: вызывающий сейчас переходит к другому
+    // файлу, и оставленный кэш описывал бы уже не его.
     g_file_loc.valid = false;
 }
 
@@ -700,9 +865,12 @@ static void file_loc_store(EXFAT_Instance* fs, const char* path, uint32_t parent
 }
 
 
-// Ищет запись с именем target_name (регистронезависимо, ASCII-фолд —
-// достаточно, пока все имена в проекте латиница/цифры/точка/подчёркивание,
-// см. issuse.txt про upcase table) в каталоге dir_cluster.
+// Ищет запись с именем target_name в каталоге dir_cluster.
+// Сравнение побайтное по UTF-8 (issuse.txt №39 — имена теперь переводятся
+// из UTF-16 целиком), регистр складывается ТОЛЬКО для ASCII: таблицу
+// upcase тома мы не читаем, поэтому "Файл.txt" и "файл.txt" для нас
+// разные имена. Это осознанное ограничение, а не недосмотр — тот же
+// фолд применяет и exfat_name_hash_u16(), так что поиск и хеш согласованы.
 static bool exfat_dir_scan(EXFAT_Instance* fs, uint32_t dir_cluster, bool dir_no_chain, uint64_t dir_len,
                             const char* target_name, ExfatSlot* out) {
     out->found = false;
@@ -895,6 +1063,14 @@ bool exfat_format_dir_listing(EXFAT_Instance* fs, uint32_t dir_cluster, char* ou
     }
 
     if (truncated) { my_strcpy(staging + offset, "...\n"); offset += 4; }
+    // НАЙДЕНО НА ЖЕЛЕЗЕ 2026-11-09: `ls` на ПУСТОМ каталоге печатал мусор
+    // (" root/d1" вместо ничего). Причина — staging СТАТИЧЕСКИЙ, и при
+    // offset == 0 (пустой каталог) memcpy копировал ровно один байт, а это
+    // был первый байт ПРЕДЫДУЩЕГО листинга (' ' от " [FAT] ..."). Дальше в
+    // SHM лежал путь, который туда положил вызывающий, — он и дочитывался
+    // как продолжение строки. Терминатор обязан стоять явно: my_strcpy
+    // выше ставит его только там, где что-то дописал.
+    staging[offset] = '\0';
     my_memcpy(out_buffer, staging, offset + 1);
     return true;
 }
@@ -1703,7 +1879,13 @@ static bool free_fat_chain(EXFAT_Instance* fs, uint32_t start_cluster) {
     bool ok = true;
     while (cluster >= 2 && guard++ < 65536) {
         uint32_t next = fat_get_entry(fs, cluster);
-        fat_set_entry(fs, cluster, 0);
+        // Отказ обнуления FAT учитываем так же, как отказ битмапа (найдено
+        // аудитом 2026-11-09 — он единственный тут не учитывался). Если
+        // запись FAT осталась, а кластер в битмапе уже свободен, его отдадут
+        // другому файлу, а стухшая цепочка продолжит на него ссылаться. Нам
+        // она не нужна (запись каталога помечена удалённой), но чужая ОС или
+        // восстановление данных пойдут по ней и прочитают чужое.
+        if (!fat_set_entry(fs, cluster, 0)) ok = false;
         if (!bitmap_set_bit(fs, cluster, false)) ok = false;
         if (!exfat_cluster_has_next(next)) break;
         cluster = next;
@@ -1834,13 +2016,19 @@ static bool copy_extent(EXFAT_Instance* fs, uint32_t src_first, uint32_t dst_fir
 // ============================================================================
 // === ЭТАП B: NameHash/SetChecksum + ЗАПИСЬ НАБОРА DIRECTORY ENTRIES ===
 // ============================================================================
-static uint16_t exfat_name_hash(const char* ascii_name, int len) {
+// issuse.txt №39 — хеш считается по UTF-16-юнитам, как требует спека
+// (NameHash берётся от Up-cased имени в UTF-16LE, байт за байтом).
+// Регистр складываем только для ASCII: таблицу upcase тома мы не читаем,
+// и для не-ASCII юнит идёт как есть. Это то же допущение, что и в
+// сопоставлении имён (exfat_dir_scan), и оно согласовано с ним — наши
+// собственные поиски всегда находят наши собственные файлы.
+static uint16_t exfat_name_hash_u16(const uint16_t* units, int n) {
     uint16_t hash = 0;
-    for (int i = 0; i < len; i++) {
-        uint8_t ch = (uint8_t)ascii_upcase(ascii_name[i]);
-        // UTF-16LE code unit = {ch, 0} — младший байт, потом старший (всегда 0 для ASCII).
-        hash = (uint16_t)(((hash << 15) | (hash >> 1)) + ch);
-        hash = (uint16_t)(((hash << 15) | (hash >> 1)) + 0);
+    for (int i = 0; i < n; i++) {
+        uint16_t u = units[i];
+        if (u < 0x80) u = (uint16_t)ascii_upcase((char)u);
+        hash = (uint16_t)(((hash << 15) | (hash >> 1)) + (u & 0xFF));
+        hash = (uint16_t)(((hash << 15) | (hash >> 1)) + (u >> 8));
     }
     return hash;
 }
@@ -1852,12 +2040,19 @@ static uint16_t exfat_name_hash(const char* ascii_name, int len) {
 // "на месте" (перезапись существующей записи без изменения имени).
 static bool exfat_write_entry_set_at(DirCursor start_cursor, const char* name, uint16_t attrs,
                                       uint32_t first_cluster, uint64_t data_length, bool no_fat_chain) {
-    int name_len = my_strlen(name);
-    if (name_len == 0 || name_len > 255) return false;
+    // issuse.txt №39 — на диск имя едет в UTF-16LE, а длина в поле
+    // NameLength и число записей 0xC1 считаются в ЮНИТАХ, не в байтах
+    // UTF-8. Для латиницы это ровно прежние числа; для не-ASCII прежний
+    // код записал бы байты UTF-8 как отдельные юниты, и имя на диске
+    // получилось бы мусором.
+    if (my_strlen(name) > EXFAT_NAME_MAX_BYTES) return false;
+    uint16_t u16[EXFAT_NAME_MAX_UNITS];
+    int name_len = utf8_to_utf16(name, u16, EXFAT_NAME_MAX_UNITS);
+    if (name_len <= 0) return false; // пустое или битая UTF-8-последовательность
     int name_entries = (name_len + 14) / 15;
     int secondary_count = 1 + name_entries;
     int total_entries = 1 + secondary_count;
-    if (total_entries > 19) return false; // 255 символов имени — практический потолок этого проекта (buffers[64] у вызывающих)
+    if (total_entries > 19) return false; // 255 юнитов имени — потолок самой спеки
 
     uint8_t entries[19 * 32];
     for (int i = 0; i < total_entries * 32; i++) entries[i] = 0;
@@ -1878,7 +2073,7 @@ static bool exfat_write_entry_set_at(DirCursor start_cursor, const char* name, u
     se[0] = 0xC0;
     se[1] = (uint8_t)(0x01 | (no_fat_chain ? 0x02 : 0x00)); // AllocationPossible=1 всегда + NoFatChain
     se[3] = (uint8_t)name_len;
-    uint16_t hash = exfat_name_hash(name, name_len);
+    uint16_t hash = exfat_name_hash_u16(u16, name_len);
     se[4] = (uint8_t)(hash & 0xFF);
     se[5] = (uint8_t)(hash >> 8);
     for (int b = 0; b < 8; b++) se[8 + b] = (uint8_t)((data_length >> (8 * b)) & 0xFF);  // ValidDataLength
@@ -1894,7 +2089,7 @@ static bool exfat_write_entry_set_at(DirCursor start_cursor, const char* name, u
         ne[0] = 0xC1;
         for (int ci = 0; ci < 15; ci++) {
             int name_idx = e * 15 + ci;
-            uint16_t code = (name_idx < name_len) ? (uint8_t)name[name_idx] : 0x0000;
+            uint16_t code = (name_idx < name_len) ? u16[name_idx] : 0x0000;
             ne[2 + ci * 2] = (uint8_t)(code & 0xFF);
             ne[2 + ci * 2 + 1] = (uint8_t)(code >> 8);
         }
@@ -1931,6 +2126,20 @@ static bool exfat_write_entry_set_at(DirCursor start_cursor, const char* name, u
 // напрямую на месте старой записи). Каталог должен быть уже создан НАШИМ
 // кодом как один смежный (NoFatChain=1) кластер — рост каталога за пределы
 // одного кластера не реализован.
+// issuse.txt №61 — НАЙДЕНО ДОЛГИМ ПРОГОНОМ НА ЖЕЛЕЗЕ 2026-11-08.
+// Удалённая запись каталога ПЕРЕИСПОЛЬЗУЕМА. В exFAT удаление сбрасывает
+// старший бит поля EntryType (InUse, spec 6.2): файл 0x85 -> 0x05, Stream
+// 0xC0 -> 0x40, Name 0xC1 -> 0x41. То есть запись НЕ НОЛЬ, и прежний
+// поиск, принимавший только 0x00 (маркер конца каталога), её пропускал.
+// Следствие: каждое создание съедало НОВЫЕ слоты, удаление их не
+// возвращало, и каталог расходовался монотонно. После 224 циклов
+// создания/удаления ОДНОГО файла `touch` начал отказывать при пяти
+// видимых файлах и 27 ГБ свободного места — а `ls` этого не показывал,
+// потому что удалённые записи он скрывает.
+static inline bool dir_slot_is_reusable(const uint8_t* slot) {
+    return slot[0] == 0x00 || (slot[0] & 0x80) == 0;
+}
+
 static bool find_free_slot_run(EXFAT_Instance* fs, uint32_t dir_cluster, bool dir_no_chain, uint64_t dir_len,
                                 int slots_needed, DirCursor* out_cur) {
     dir_cursor_init(out_cur, fs, dir_cluster, dir_no_chain, dir_len);
@@ -1938,6 +2147,8 @@ static bool find_free_slot_run(EXFAT_Instance* fs, uint32_t dir_cluster, bool di
         uint8_t* slot = dir_cursor_current(out_cur);
         if (!slot) return false;
         if (slot[0] == 0x00) {
+            // Конец каталога: всё за ним не использовано. Ветка оставлена
+            // БЕЗ изменений — она работала, и трогать её незачем.
             DirCursor probe = *out_cur;
             bool fits = true;
             for (int i = 1; i < slots_needed; i++) {
@@ -1945,19 +2156,285 @@ static bool find_free_slot_run(EXFAT_Instance* fs, uint32_t dir_cluster, bool di
             }
             return fits;
         }
+        if ((slot[0] & 0x80) == 0) {
+            // Удалённая запись. В отличие от ветки выше, "дальше тоже
+            // свободно" НЕ ГАРАНТИРОВАНО: за дырой может стоять живой
+            // набор. Поэтому проверяем КАЖДЫЙ слот прогона, и если не
+            // влезло — продолжаем искать, а не отказываем.
+            DirCursor probe = *out_cur;
+            bool fits = true;
+            for (int i = 1; i < slots_needed; i++) {
+                if (!dir_cursor_advance(&probe)) { fits = false; break; }
+                uint8_t* s2 = dir_cursor_current(&probe);
+                if (!s2 || !dir_slot_is_reusable(s2)) { fits = false; break; }
+            }
+            if (fits) return true;
+        }
         if (!dir_cursor_advance(out_cur)) return false;
     }
 }
 
-static bool exfat_write_entry_set(EXFAT_Instance* fs, uint32_t dir_cluster, bool dir_no_chain, uint64_t dir_len,
-                                   const char* name, uint16_t attrs, uint32_t first_cluster, uint64_t data_length, bool no_fat_chain) {
-    int name_len = my_strlen(name);
-    if (name_len == 0) return false;
+// ============================================================================
+// === РОСТ КАТАЛОГА (issuse.txt №61) ===
+// ============================================================================
+// Каталог создавался РОВНО В ОДИН кластер и больше не рос. Потолок —
+// sectors_per_cluster * 16 слотов по 32 байта, а на один файл уходит 3
+// слота (0x85 + 0xC0 + 0xC1): при 32-килобайтном кластере это ~340 файлов,
+// при 4-килобайтном — ~42. Переиспользование удалённых записей (см. ниже,
+// dir_slot_is_reusable) потолок отодвигает, но не снимает: каталог,
+// забитый ЖИВЫМИ записями, отказывал в создании файла, хотя на томе
+// свободны гигабайты. Отказ выглядел как "место кончилось", а место было.
+//
+// Растим на ОДИН кластер за раз — по требованию, из точки, где место
+// реально не нашлось. Два случая, и они разные:
+//   * КОРЕНЬ. У него нет своей записи в каталоге, и длины его нигде не
+//     записано: обход идёт по FAT-цепочке до конца (NoFatChain=0,
+//     max_clusters=0xFFFFFFFF у курсора). Значит достаточно продлить
+//     цепочку — новый кластер может лежать где угодно.
+//   * СВОЙ каталог (NoFatChain=1). Экстент смежный, цепочки у него нет
+//     вовсе, поэтому новый кластер обязан лечь ВПЛОТНУЮ за прежним, и
+//     его длину надо дописать в его СОБСТВЕННУЮ запись у родителя.
+//     Если вплотную занято — честный отказ: переезд каталога целиком это
+//     отдельная работа, и делать её молча внутри создания файла нельзя.
+
+// Занулить кластер. Новые слоты обязаны читаться как 0x00 — это маркер
+// конца каталога, на него опирается весь поиск места. Батчами, а не по
+// сектору: на кластере в 128 КБ посекторная запись это 256 round-trip'ов
+// (та же причина, что в exfat_create_dir).
+static bool exfat_zero_cluster(EXFAT_Instance* fs, uint32_t cluster) {
+    uint32_t sectors_per_cluster = 1u << fs->sectors_per_cluster_shift;
+    static char zero_buf[512 * 8] = {0};
+    uint32_t sec = cluster_to_sector(fs, cluster);
+    uint32_t remaining = sectors_per_cluster;
+    while (remaining > 0) {
+        uint32_t chunk = exfat_local_chunk(fs, remaining); // zero_buf локальный
+        g_exfat_io_tag = EXFAT_IO_ENTRY_WRITE;
+        if (!fs->write_blocks(sec, chunk, zero_buf)) return false;
+        sec += chunk;
+        remaining -= chunk;
+    }
+    return true;
+}
+
+// Путь САМОГО каталога из полного пути создаваемого в нём объекта:
+// "/root/a.txt" -> "/root", "/a.txt" -> "/". Путь сначала нормализуется —
+// тем же вызовом, что и в exfat_resolve_parent(), иначе относительный путь
+// и cwd разъехались бы с тем, куда реально пошла запись.
+static bool exfat_dir_path_of(EXFAT_Instance* fs, const char* path, char* out, int cap) {
+    char normalized[256];
+    if (!exfat_normalize_path(fs, path, normalized, sizeof(normalized))) return false;
+    int last = -1;
+    for (int i = 0; normalized[i]; i++) if (normalized[i] == '/') last = i;
+    if (last < 0) return false;            // нормализованный путь обязан начинаться с '/'
+    if (last == 0) { if (cap < 2) return false; out[0] = '/'; out[1] = '\0'; return true; }
+    if (last >= cap) return false;
+    for (int i = 0; i < last; i++) out[i] = normalized[i];
+    out[last] = '\0';
+    return true;
+}
+
+// Дописать УЖЕ ВЫДЕЛЕННЫЙ кластер в конец FAT-цепочки каталога.
+// Применимо к корню и к чужеродным фрагментированным каталогам
+// (NoFatChain=0) — у своих (NoFatChain=1) цепочки нет вовсе.
+// out_len_clusters — сколько кластеров БЫЛО в цепочке до добавления.
+// Нужен, потому что для цепочечного каталога длина из его записи может
+// расходиться с фактической цепочкой (её писала чужая ОС), а писать в
+// запись заведомо неверную длину нельзя: обход у нас её игнорирует, но
+// другие ОС на неё опираются.
+static bool exfat_chain_append_cluster(EXFAT_Instance* fs, uint32_t chain_start, uint32_t fresh,
+                                        uint32_t* out_len_clusters = nullptr) {
+    // Последний кластер цепочки. Потолок шагов — тот же приём, что в
+    // dir_cursor_advance(): зацикленная цепочка не должна висеть вечно.
+    uint32_t last = chain_start;
+    int guard = 0;
+    while (guard < 65536) {
+        uint32_t next = fat_get_entry(fs, last);
+        if (!exfat_cluster_has_next(next)) break;
+        last = next;
+        guard++;
+    }
+    if (guard >= 65536) return false; // цепочке не доверяем
+    if (out_len_clusters) *out_len_clusters = (uint32_t)guard + 1; // сам chain_start тоже кластер
+    // ПОРЯДОК ОБЯЗАТЕЛЕН: сначала новый кластер получает признак конца
+    // цепочки, и только потом прежний последний начинает на него
+    // указывать. Наоборот — обрыв питания между двумя записями оставил бы
+    // цепочку, уходящую в кластер без терминатора.
+    if (!fat_set_entry(fs, fresh, 0xFFFFFFFFu)) return false;
+    return fat_set_entry(fs, last, fresh);
+}
+
+// Вырастить каталог на один кластер. out_new_len — новая длина для
+// курсора (у корня длины нет, остаётся прежней).
+// io_no_chain — ВХОД И ВЫХОД: если смежный экстент продлить не удалось,
+// каталог переводится на FAT-цепочку, и вызывающий обязан узнать новый
+// формат, иначе его следующий обход пойдёт по смежным кластерам, которых
+// уже нет.
+static bool exfat_dir_grow(EXFAT_Instance* fs, const char* dir_path,
+                            uint32_t dir_cluster, bool* io_no_chain, uint64_t dir_len,
+                            uint64_t* out_new_len) {
+    bool dir_no_chain = *io_no_chain;
+    *out_new_len = dir_len;
+    uint32_t bpc = EXFAT_SECTOR_SIZE << fs->sectors_per_cluster_shift;
+    if (bpc == 0 || dir_cluster < 2) return false;
+
+    // --- КОРЕНЬ: своей записи в каталоге у него нет, длины нигде не
+    // записано, обход идёт по цепочке до конца. Значит вся работа — выдать
+    // кластер, занулить и продлить цепочку.
+    if (dir_cluster == fs->root_cluster) {
+        uint32_t fresh = bitmap_alloc_run(fs, 1);
+        if (fresh == 0) return false;
+        if (!exfat_zero_cluster(fs, fresh) || !exfat_chain_append_cluster(fs, dir_cluster, fresh)) {
+            bitmap_free_run(fs, fresh, 1);
+            return false;
+        }
+        return true;
+    }
+
+    // --- ЛЮБОЙ ДРУГОЙ каталог: длину придётся дописать в его СОБСТВЕННУЮ
+    // запись у родителя, поэтому находим её ПЕРВЫМ делом — до того, как
+    // что-то занято и надо откатывать.
+    char dir_base[256];
+    uint32_t gp = exfat_resolve_parent(fs, dir_path, dir_base);
+    if (gp == 0xFFFFFFFF || dir_base[0] == '\0') return false;
+    bool gp_no_chain; uint64_t gp_len;
+    resolve_dir_extent(fs, gp, &gp_no_chain, &gp_len);
+    ExfatSlot self;
+    if (!exfat_dir_scan(fs, gp, gp_no_chain, gp_len, dir_base, &self) || !self.found || !self.is_dir) return false;
+    if (self.first_cluster != dir_cluster) return false; // не тот каталог — лучше отказать, чем править чужую запись
+
+    uint32_t used = (uint32_t)((dir_len + bpc - 1) / bpc);
+    if (used == 0) used = 1; // mkdir пишет bpc, нуля здесь быть не должно
+
+    uint32_t fresh;
+    bool to_chain = false; // каталог придётся перевести со смежного экстента на цепочку
+    if (dir_no_chain) {
+        // Свой каталог: экстент смежный, цепочки нет — проще всего положить
+        // новый кластер ВПЛОТНУЮ, тогда формат не меняется вовсе.
+        if (bitmap_try_alloc_at(fs, dir_cluster + used, 1)) {
+            fresh = dir_cluster + used;
+        } else {
+            // ЖИВОЙ ФАКТ 2026-11-09: вплотную почти всегда занято — сразу за
+            // каталогом лежат данные файлов, которые в нём же и созданы.
+            // Первая версия здесь честно отказывала, и каталог не рос НИ
+            // РАЗУ: dirfulltest упёрся ровно в ёмкость одного кластера
+            // (335 файлов при 32 КБ). Поэтому вместо отказа переводим
+            // каталог на FAT-цепочку — это штатный формат exFAT
+            // (NoFatChain = 0), его читает любая ОС, и после перевода
+            // кластер можно брать где угодно.
+            fresh = bitmap_alloc_run(fs, 1);
+            if (fresh == 0) return false;
+            to_chain = true;
+        }
+    } else {
+        // Чужеродный фрагментированный каталог: место подойдёт любое.
+        fresh = bitmap_alloc_run(fs, 1);
+        if (fresh == 0) return false;
+    }
+
+    if (!exfat_zero_cluster(fs, fresh)) { bitmap_free_run(fs, fresh, 1); return false; }
+
+    if (to_chain) {
+        // ПОРЯДОК ВАЖЕН И ОН БЕЗОПАСЕН: пока в записи каталога стоит
+        // NoFatChain = 1, записи FAT для него не значат НИЧЕГО — их никто
+        // не читает. Поэтому сначала выкладываем на диск ВСЮ цепочку
+        // (смежные кластеры 0..used-1, затем новый, затем терминатор), и
+        // только после этого ОДНОЙ записью каталога меняем флаг и длину.
+        // Обрыв питания до этой записи оставляет каталог прежним — лишние
+        // записи FAT безвредны; обрыв после неё оставляет корректную
+        // цепочку. Промежуточного состояния, в котором каталог испорчен,
+        // не существует.
+        for (uint32_t k = 0; k + 1 < used; k++) {
+            if (!fat_set_entry(fs, dir_cluster + k, dir_cluster + k + 1)) { bitmap_free_run(fs, fresh, 1); return false; }
+        }
+        if (!fat_set_entry(fs, fresh, 0xFFFFFFFFu))            { bitmap_free_run(fs, fresh, 1); return false; }
+        if (!fat_set_entry(fs, dir_cluster + used - 1, fresh)) { bitmap_free_run(fs, fresh, 1); return false; }
+    } else if (!dir_no_chain) {
+        // Длину берём по ФАКТИЧЕСКОЙ цепочке, а не из записи каталога: для
+        // чужеродного каталога запись писала другая ОС, и верить ей как
+        // источнику числа кластеров нельзя.
+        uint32_t chain_had = 0;
+        if (!exfat_chain_append_cluster(fs, dir_cluster, fresh, &chain_had)) { bitmap_free_run(fs, fresh, 1); return false; }
+        if (chain_had > 0) used = chain_had;
+    }
+
+    bool new_no_chain = dir_no_chain && !to_chain;
+    uint64_t grown = (uint64_t)(used + 1) * bpc;
+    if (!exfat_write_entry_set_at(self.entry_start, dir_base, self.attrs, dir_cluster, grown, new_no_chain)) {
+        if (dir_no_chain && !to_chain) {
+            bitmap_free_run(fs, fresh, 1);
+        }
+        // В цепочечных случаях кластер НЕ освобождаем намеренно: он уже
+        // вшит в цепочку (или цепочка уже выложена), и освободить его в
+        // битмапе значит отдать кому-то другому кластер, на который
+        // каталог может начать ссылаться. Лишний занятый пустой кластер
+        // безопасен — он занулён, то есть читается как конец каталога;
+        // обратная ошибка фатальна.
+        return false;
+    }
+    // НАЙДЕНО НА ЖЕЛЕЗЕ 2026-11-09, И БЕЗ ЭТОГО РОСТ БЕСПОЛЕЗЕН.
+    // resolve_dir_extent() проверяет fs->current_dir_cluster РАНЬШЕ, чем
+    // DirExtentCache, и отдаёт снимок, снятый при `cd` в этот каталог. Для
+    // выросшего текущего каталога снимок устарел: он говорит "один смежный
+    // кластер". Живой прогон dirfulltest: все 600 файлов СОЗДАЛИСЬ (каждое
+    // создание не находило места, растило каталог ещё на кластер и
+    // укладывалось в него), а поиском находились только первые 333 — то
+    // есть ровно первый кластер. Каталог при этом разросся на 267 лишних
+    // кластеров, и df показал 60 МБ занятого вместо ожидаемых 19.
+    // Обновляем снимок здесь же: он часть того же состояния, что и запись
+    // каталога, и обновлять его обязан тот, кто меняет каталог.
+    if (dir_cluster == fs->current_dir_cluster) {
+        fs->current_dir_no_fat_chain = new_no_chain;
+        fs->current_dir_byte_length  = grown;
+    }
+    *io_no_chain = new_no_chain;
+    *out_new_len = grown;
+    // Рост каталога — редкое и важное событие: печатаем всегда, иначе
+    // такие расхождения снова придётся искать по косвенным признакам.
+    g_exfat_log_dir_grow = true;
+    g_exfat_log_dir_grow_clusters = used + 1;
+    g_exfat_log_dir_grow_chain = !new_no_chain;
+    return true;
+}
+
+// dir_no_chain и dir_len — ПО ССЫЛКЕ: если каталогу пришлось вырасти,
+// вызывающий обязан увидеть и новую длину, и новый формат размещения —
+// рост со смежного экстента может перевести каталог на FAT-цепочку.
+// Без этого он продолжил бы работать с прежними значениями, его следующий
+// поиск пошёл бы не по тем кластерам и не нашёл запись, которую мы только
+// что положили (ровно этим кончается file_loc_store в exfat_write_file).
+// dir_path — путь САМОГО каталога, нужен только для роста (issuse.txt №61).
+// nullptr означает "расти нельзя": отказ, как было раньше.
+static bool exfat_write_entry_set(EXFAT_Instance* fs, uint32_t dir_cluster, bool& dir_no_chain, uint64_t& dir_len,
+                                   const char* name, uint16_t attrs, uint32_t first_cluster, uint64_t data_length, bool no_fat_chain,
+                                   const char* dir_path = nullptr) {
+    // issuse.txt №39 — сколько записей 0xC1 понадобится, зависит от числа
+    // UTF-16-юнитов, а не байт UTF-8: иначе место искали бы с запасом или,
+    // хуже, с недостатком.
+    uint16_t u16_probe[EXFAT_NAME_MAX_UNITS];
+    int name_len = utf8_to_utf16(name, u16_probe, EXFAT_NAME_MAX_UNITS);
+    if (name_len <= 0) return false;
     int name_entries = (name_len + 14) / 15;
     int total_entries = 2 + name_entries;
 
     DirCursor cur;
-    if (!find_free_slot_run(fs, dir_cluster, dir_no_chain, dir_len, total_entries, &cur)) return false;
+    if (!find_free_slot_run(fs, dir_cluster, dir_no_chain, dir_len, total_entries, &cur)) {
+        // issuse.txt №61 — места в каталоге нет. Это НЕ значит, что места
+        // нет на томе: каталог просто упёрся в свой единственный кластер.
+        // Растим на один кластер и ищем заново — ровно один раз, чтобы
+        // отказ по другой причине не превратился в цикл роста.
+        if (dir_path == nullptr) return false;
+        uint64_t grown = 0;
+        // dir_no_chain тоже может измениться: если вплотную занято, каталог
+        // переводится на FAT-цепочку, и дальше его надо обходить именно так.
+        if (!exfat_dir_grow(fs, dir_path, dir_cluster, &dir_no_chain, dir_len, &grown)) return false;
+        dir_len = grown;
+        // exfat_dir_grow() ходила к РОДИТЕЛЮ каталога и этим вытеснила из
+        // DirExtentCache запись про сам каталог — вернуть её обязаны здесь,
+        // иначе следующий resolve_dir_extent() получит небезопасный откат
+        // {цепочка, длина 0} и увидит каталог одним кластером.
+        cache_dir_extent(fs, dir_cluster, dir_no_chain, dir_len);
+        if (!find_free_slot_run(fs, dir_cluster, dir_no_chain, dir_len, total_entries, &cur)) return false;
+    }
     return exfat_write_entry_set_at(cur, name, attrs, first_cluster, data_length, no_fat_chain);
 }
 
@@ -1997,7 +2474,11 @@ bool exfat_create_file(EXFAT_Instance* fs, const char* path, bool* out_existed) 
         return true; // уже существует
     }
 
-    return exfat_write_entry_set(fs, parent_clus, parent_no_chain, parent_len, basename, 0x20 /* ARCHIVE */, 0, 0, true);
+    // issuse.txt №61 — путь самого каталога: нужен, чтобы при нехватке
+    // слотов его можно было вырастить (запись о длине лежит у родителя).
+    char dir_path[256];
+    const char* grow_path = exfat_dir_path_of(fs, path, dir_path, sizeof(dir_path)) ? dir_path : nullptr;
+    return exfat_write_entry_set(fs, parent_clus, parent_no_chain, parent_len, basename, 0x20 /* ARCHIVE */, 0, 0, true, grow_path);
 }
 
 bool exfat_write_file(EXFAT_Instance* fs, const char* path, const char* text, uint32_t len) {
@@ -2008,23 +2489,15 @@ bool exfat_write_file(EXFAT_Instance* fs, const char* path, const char* text, ui
     ExfatSlot slot;
     bool exists;
 
-    if (file_loc_same_path(fs, path)) {
-        // Тот же файл, что и в прошлый раз — поиск не нужен (см. FileLocCache).
-        parent_clus     = g_file_loc.parent_clus;
-        parent_no_chain = g_file_loc.parent_no_chain;
-        parent_len      = g_file_loc.parent_len;
-        loc_copy(basename, g_file_loc.basename, (int)sizeof(basename));
-        slot            = g_file_loc.slot;
-        exists          = true;
-    } else {
-        parent_clus = exfat_resolve_parent(fs, path, basename);
-        if (parent_clus == 0xFFFFFFFF || basename[0] == '\0') return false;
-        resolve_dir_extent(fs, parent_clus, &parent_no_chain, &parent_len);
-        exists = exfat_dir_scan(fs, parent_clus, parent_no_chain, parent_len, basename, &slot) && slot.found;
-        if (exists && !slot.is_dir) {
-            file_loc_store(fs, path, parent_clus, parent_no_chain, parent_len, basename, slot);
-        }
-    }
+    // issuse.txt №44 — кэш места файла здесь НЕ читается и НЕ заполняется.
+    // Раньше тут стояла развилка "if (file_loc_same_path(...)) взять всё из
+    // кэша", но file_loc_invalidate() строкой выше только что снял признак
+    // годности, так что ветка была недостижима — мёртвый код, создававший
+    // ложное впечатление, что перезапись кэшем пользуется.
+    parent_clus = exfat_resolve_parent(fs, path, basename);
+    if (parent_clus == 0xFFFFFFFF || basename[0] == '\0') return false;
+    resolve_dir_extent(fs, parent_clus, &parent_no_chain, &parent_len);
+    exists = exfat_dir_scan(fs, parent_clus, parent_no_chain, parent_len, basename, &slot) && slot.found;
     if (exists && slot.is_dir) return false; // нельзя echo> в каталог
 
     uint32_t bpc = EXFAT_SECTOR_SIZE << fs->sectors_per_cluster_shift;
@@ -2046,7 +2519,9 @@ bool exfat_write_file(EXFAT_Instance* fs, const char* path, const char* text, ui
         // файл плодил бы дыры в каталоге — see find_free_slot_run).
         written = exfat_write_entry_set_at(slot.entry_start, basename, 0x20, new_clus, len, true);
     } else {
-        written = exfat_write_entry_set(fs, parent_clus, parent_no_chain, parent_len, basename, 0x20, new_clus, len, true);
+        char dir_path[256]; // issuse.txt №61 — см. тот же приём в exfat_create_file
+        const char* grow_path = exfat_dir_path_of(fs, path, dir_path, sizeof(dir_path)) ? dir_path : nullptr;
+        written = exfat_write_entry_set(fs, parent_clus, parent_no_chain, parent_len, basename, 0x20, new_clus, len, true, grow_path);
     }
 
     if (!written) {
@@ -2055,6 +2530,35 @@ bool exfat_write_file(EXFAT_Instance* fs, const char* path, const char* text, ui
     }
 
     if (exists) free_slot_data(fs, slot); // старые данные — только ПОСЛЕ успешной перезаписи записи
+
+    // issuse.txt №44 — кэш заполняется ТОЛЬКО ЗДЕСЬ и только новой правдой.
+    //
+    // ЧТО БЫЛО СЛОМАНО. file_loc_store() звалась ВЫШЕ, до записи, со СТАРЫМ
+    // слотом, и кэш оставался годным (valid=true), но врущим: в нём лежали
+    // длина и первый кластер ДО перезаписи, а free_slot_data() строкой выше
+    // эти самые кластеры уже отдал в битмап. Дальше:
+    //   * exfat_read_file() берёт длину из кэша и возвращает старую, вплоть
+    //     до EOF на непустом файле (обнулили в 0, записали 256 — чтение
+    //     отвечало 0, потому что в кэше ещё 0);
+    //   * exfat_append_file() берёт из кэша old_len и first_cluster, считает
+    //     new_len = старая + новая (после обнуления файла с 256 байт
+    //     дописывание 256 давало 512) и пишет данные в ОСВОБОЖДЁННЫЕ
+    //     кластеры, а отложенный сброс (entry_dirty) потом заносит эту
+    //     ложную пару {длина, первый кластер} в саму запись каталога — то
+    //     есть портит том, а не только отвечает неверным числом.
+    //
+    // Условие new_clus != 0 — та же оговорка, что в exfat_read_file() и
+    // exfat_append_file(): пустой файл кэшировать нечем (кластера нет),
+    // следующая операция один раз обойдёт каталог и заполнит кэш сама.
+    if (exists && new_clus != 0) {
+        ExfatSlot fresh = slot;      // entry_start/secondary_count/имя не менялись — запись правилась НА МЕСТЕ
+        fresh.first_cluster = new_clus;
+        fresh.data_length   = len;
+        fresh.attrs         = 0x20;  // ровно то, что ушло в exfat_write_entry_set_at выше
+        fresh.no_fat_chain  = true;
+        fresh.is_dir        = false;
+        file_loc_store(fs, path, parent_clus, parent_no_chain, parent_len, basename, fresh);
+    }
     return true;
 }
 
@@ -2275,9 +2779,11 @@ bool exfat_stream_open(EXFAT_Instance* fs, const char* path, uint64_t reserve_by
     // С полным резервом в длине крах оставляет файл с мусорным хвостом —
     // некрасиво, но rm вернёт всё место до байта.
     uint64_t reserved_bytes = (uint64_t)need * bpc;
+    char dir_path[256]; // issuse.txt №61 — см. тот же приём в exfat_create_file
+    const char* grow_path = exfat_dir_path_of(fs, path, dir_path, sizeof(dir_path)) ? dir_path : nullptr;
     bool ok = exists
         ? exfat_write_entry_set_at(slot.entry_start, basename, 0x20, clus, reserved_bytes, true)
-        : exfat_write_entry_set(fs, parent_clus, parent_no_chain, parent_len, basename, 0x20, clus, reserved_bytes, true);
+        : exfat_write_entry_set(fs, parent_clus, parent_no_chain, parent_len, basename, 0x20, clus, reserved_bytes, true, grow_path);
     if (!ok) { bitmap_free_run(fs, clus, need); return false; }
 
     // Старые данные освобождаем только ПОСЛЕ успешной перезаписи записи —
@@ -2414,7 +2920,9 @@ bool exfat_mkdir(EXFAT_Instance* fs, const char* path, bool* out_existed) {
     // 0 — иначе DirCursor решит, что у каталога 0 валидных кластеров
     // (ceil(0/bpc)=0), хотя кластер реально выделен и обнулён.
     uint32_t bpc = EXFAT_SECTOR_SIZE << fs->sectors_per_cluster_shift;
-    if (!exfat_write_entry_set(fs, parent_clus, parent_no_chain, parent_len, basename, 0x10 /* DIRECTORY */, new_clus, bpc, true)) {
+    char dir_path[256]; // issuse.txt №61 — см. тот же приём в exfat_create_file
+    const char* grow_path = exfat_dir_path_of(fs, path, dir_path, sizeof(dir_path)) ? dir_path : nullptr;
+    if (!exfat_write_entry_set(fs, parent_clus, parent_no_chain, parent_len, basename, 0x10 /* DIRECTORY */, new_clus, bpc, true, grow_path)) {
         bitmap_free_run(fs, new_clus, 1);
         return false;
     }
@@ -2478,5 +2986,7 @@ bool exfat_rename_file(EXFAT_Instance* fs, const char* old_path, const char* new
         return false;
     }
     uint16_t attrs = slot.is_dir ? 0x10 : 0x20;
-    return exfat_write_entry_set(fs, new_parent, new_parent_no_chain, new_parent_len, new_basename, attrs, slot.first_cluster, slot.data_length, slot.no_fat_chain);
+    char new_dir_path[256]; // issuse.txt №61 — каталог НАЗНАЧЕНИЯ тоже может быть полон
+    const char* grow_path = exfat_dir_path_of(fs, new_path, new_dir_path, sizeof(new_dir_path)) ? new_dir_path : nullptr;
+    return exfat_write_entry_set(fs, new_parent, new_parent_no_chain, new_parent_len, new_basename, attrs, slot.first_cluster, slot.data_length, slot.no_fat_chain, grow_path);
 }
