@@ -1,7 +1,25 @@
 #include <sel4/sel4.h>
 #include "h/exfat.h"
+#include "h/fs_policy.h" // FS_QUOTA_UNLIMITED (шаг 4 модели доступа)
 
 uint32_t g_exfat_io_tag = EXFAT_IO_OTHER;
+// issuse.txt №63 — ТЕГ ОБЯЗАН ВОССТАНАВЛИВАТЬСЯ НА ВЫХОДЕ.
+// Раньше каждый путь просто присваивал g_exfat_io_tag и не возвращал
+// прежнее значение, поэтому вложенные вызовы крали атрибуцию друг у
+// друга: в цикле "дописать -> прочитать для сверки" записи следующего
+// дописывания приписывались чтению, потому что тег оставался с посверки.
+// Прибор врал арифметически: сумма по тегам 30885 команд при 30854
+// командах всего, а тег "чтение экстента" насчитал 23284 при 15732
+// чтениях вообще. Оптимизация по таким цифрам была бы оптимизацией не
+// того (см. №62).
+// Образец взят из usb_driver (StepScope для шагов сторожа): ставим на
+// входе, возвращаем прежний на выходе, в том числе при раннем return.
+struct ExfatIoTagScope {
+    uint32_t prev;
+    explicit ExfatIoTagScope(uint32_t t) : prev(g_exfat_io_tag) { g_exfat_io_tag = t; }
+    ~ExfatIoTagScope() { g_exfat_io_tag = prev; }
+};
+
 // Прямые счётчики входа — тег по функции может быть неточен (разметчик
 // держит имя до следующей распознанной функции), а это считает факт.
 uint32_t g_exfat_copy_extent_calls = 0;
@@ -239,7 +257,7 @@ static uint32_t fat_get_entry(EXFAT_Instance* fs, uint32_t cluster) {
     uint32_t fat_sector = fs->fat_offset_sectors + (byte_offset / EXFAT_SECTOR_SIZE);
     uint32_t sector_offset = byte_offset % EXFAT_SECTOR_SIZE;
     char buf[512];
-    g_exfat_io_tag = EXFAT_IO_FAT;
+    ExfatIoTagScope io_tag_1(EXFAT_IO_FAT); // issuse.txt №63: ставим и ВОЗВРАЩАЕМ
     if (!fs->read_blocks(fat_sector, 1, buf)) return 0xFFFFFFFF;
     uint32_t* entries = (uint32_t*)buf;
     return entries[sector_offset / 4];
@@ -255,11 +273,11 @@ static bool fat_set_entry(EXFAT_Instance* fs, uint32_t cluster, uint32_t value) 
     uint32_t fat_sector = fs->fat_offset_sectors + (byte_offset / EXFAT_SECTOR_SIZE);
     uint32_t sector_offset = byte_offset % EXFAT_SECTOR_SIZE;
     char buf[512];
-    g_exfat_io_tag = EXFAT_IO_FAT;
+    ExfatIoTagScope io_tag_2(EXFAT_IO_FAT); // issuse.txt №63: ставим и ВОЗВРАЩАЕМ
     if (!fs->read_blocks(fat_sector, 1, buf)) return false;
     uint32_t* entries = (uint32_t*)buf;
     entries[sector_offset / 4] = value;
-    g_exfat_io_tag = EXFAT_IO_FAT;
+    ExfatIoTagScope io_tag_3(EXFAT_IO_FAT); // issuse.txt №63: ставим и ВОЗВРАЩАЕМ
     return fs->write_blocks(fat_sector, 1, buf);
 }
 
@@ -348,7 +366,7 @@ static void dir_cursor_init(DirCursor* c, EXFAT_Instance* fs, uint32_t first_clu
 static bool dir_cursor_flush(DirCursor* c) {
     if (!c->dirty) return true;
     uint32_t sector = cluster_to_sector(c->fs, c->cur_cluster) + c->sector_in_cluster;
-    g_exfat_io_tag = EXFAT_IO_DIR_CURSOR;
+    ExfatIoTagScope io_tag_4(EXFAT_IO_DIR_CURSOR); // issuse.txt №63: ставим и ВОЗВРАЩАЕМ
     if (!c->fs->write_blocks(sector, 1, c->sector_buf)) return false;
     c->dirty = false;
     return true;
@@ -361,7 +379,7 @@ static uint8_t* dir_cursor_current(DirCursor* c) {
     if (c->no_fat_chain && c->clusters_visited >= c->max_clusters) return nullptr;
     if (!c->sector_loaded) {
         uint32_t sector = cluster_to_sector(c->fs, c->cur_cluster) + c->sector_in_cluster;
-        g_exfat_io_tag = EXFAT_IO_DIR_CURSOR;
+        ExfatIoTagScope io_tag_5(EXFAT_IO_DIR_CURSOR); // issuse.txt №63: ставим и ВОЗВРАЩАЕМ
         if (!c->fs->read_blocks(sector, 1, c->sector_buf)) return nullptr;
         c->sector_loaded = true;
     }
@@ -479,6 +497,12 @@ struct ExfatDirEntry {
     // помеченный скрытым или read-only, после первого же `>>` становился
     // обычным.
     uint16_t attrs;
+    // Шаг 2 модели доступа (`ls -l`): метка времени ИЗМЕНЕНИЯ из записи
+    // 0x85, смещение 12. Формат как у DOS: биты 0-4 секунды/2, 5-10 минуты,
+    // 11-15 часы, 16-20 день, 21-24 месяц, 25-31 год минус 1980. До этого
+    // шага метки времени не читались вовсе — отсюда требование "добавить
+    // ls -lh" и тянуло за собой новую работу.
+    uint32_t mtime;
     uint32_t first_cluster;
     uint64_t data_length;
     bool no_fat_chain;
@@ -513,6 +537,8 @@ static bool exfat_next_dir_entry(DirCursor* cur, ExfatDirEntry* out) {
         DirCursor entry_start_snapshot = *cur; // cur ещё указывает НА эту 0x85-запись
         uint8_t secondary_count = slot[1];
         uint16_t attrs = (uint16_t)(slot[4] | (slot[5] << 8));
+        uint32_t mtime_raw = (uint32_t)slot[12] | ((uint32_t)slot[13] << 8)
+                           | ((uint32_t)slot[14] << 16) | ((uint32_t)slot[15] << 24);
 
         if (!dir_cursor_advance(cur)) { out->end_of_dir = true; return false; }
         uint8_t* se = dir_cursor_current(cur);
@@ -590,6 +616,7 @@ static bool exfat_next_dir_entry(DirCursor* cur, ExfatDirEntry* out) {
         out->got_entry = true;
         out->is_dir = (attrs & 0x10) != 0;
         out->attrs = attrs;
+        out->mtime = mtime_raw;
         out->first_cluster = first_cluster;
         out->data_length = data_length;
         out->no_fat_chain = no_chain;
@@ -768,7 +795,7 @@ static TailSectorCache g_tail = {nullptr, 0, false, {0}};
 
 static bool tail_cache_flush(void) {
     if (!g_tail.dirty || g_tail.fs == nullptr) { g_tail.dirty = false; return true; }
-    g_exfat_io_tag = EXFAT_IO_STREAM_WRITE;
+    ExfatIoTagScope io_tag_6(EXFAT_IO_STREAM_WRITE); // issuse.txt №63: ставим и ВОЗВРАЩАЕМ
     bool ok = g_tail.fs->write_blocks(g_tail.sector, 1, g_tail.buf);
     if (!ok) {
         // НАЙДЕНО АУДИТОМ 2026-11-09, тот же класс, что у отложенной длины
@@ -779,7 +806,7 @@ static bool tail_cache_flush(void) {
         // последняя запись в файл терялась МОЛЧА.
         // Один повтор: отказ записи одного сектора часто разовый
         // (переходный сбой шины), а два подряд уже говорят о носителе.
-        g_exfat_io_tag = EXFAT_IO_STREAM_WRITE;
+        ExfatIoTagScope io_tag_7(EXFAT_IO_STREAM_WRITE); // issuse.txt №63: ставим и ВОЗВРАЩАЕМ
         ok = g_tail.fs->write_blocks(g_tail.sector, 1, g_tail.buf);
         if (!ok) g_exfat_log_write_lost = true; // молчать нельзя, печатает драйвер
     }
@@ -798,7 +825,7 @@ static char* tail_cache_get(EXFAT_Instance* fs, uint32_t sector, bool need_exist
     if (g_tail.dirty && g_tail.fs == fs && g_tail.sector == sector) return g_tail.buf;
     if (!tail_cache_flush()) return nullptr;
     if (need_existing) {
-        g_exfat_io_tag = EXFAT_IO_STREAM_WRITE;
+        ExfatIoTagScope io_tag_8(EXFAT_IO_STREAM_WRITE); // issuse.txt №63: ставим и ВОЗВРАЩАЕМ
         if (!fs->read_blocks(sector, 1, g_tail.buf)) return nullptr;
     } else {
         for (uint32_t i = 0; i < EXFAT_SECTOR_SIZE; i++) g_tail.buf[i] = 0;
@@ -1019,7 +1046,68 @@ uint32_t exfat_find_in_dir(EXFAT_Instance* fs, uint32_t dir_cluster, const char*
     return slot.first_cluster;
 }
 
-bool exfat_format_dir_listing(EXFAT_Instance* fs, uint32_t dir_cluster, char* out_buffer, uint32_t max_len) {
+// Размер по-человечески: 7B, 643K, 12.4M, 1.2G. Два знака после точки не
+// нужны — в листинге важен порядок величины, а не байты (их показывает
+// короткий формат).
+static int exfat_fmt_human(uint64_t sz, char* out) {
+    const char* suf = "BKMGT";
+    int si = 0;
+    uint64_t whole = sz, frac10 = 0;
+    while (whole >= 1024 && si < 4) {
+        frac10 = ((whole % 1024) * 10) / 1024;
+        whole /= 1024;
+        si++;
+    }
+    int n = 0;
+    char rev[24]; int r = 0;
+    uint64_t w = whole;
+    if (w == 0) rev[r++] = '0';
+    while (w > 0) { rev[r++] = (char)('0' + (w % 10)); w /= 10; }
+    while (r > 0) out[n++] = rev[--r];
+    // Дробную часть показываем только когда она что-то значит: "12.4M"
+    // полезно, "12.0M" — шум.
+    if (si > 0 && frac10 > 0 && whole < 10) {
+        out[n++] = '.';
+        out[n++] = (char)('0' + frac10);
+    }
+    out[n++] = suf[si];
+    out[n] = '\0';
+    return n;
+}
+
+static int exfat_fmt_dec2(uint32_t v, char* out) {
+    out[0] = (char)('0' + (v / 10) % 10);
+    out[1] = (char)('0' + v % 10);
+    return 2;
+}
+
+// Метка времени exFAT -> "ГГГГ-ММ-ДД ЧЧ:ММ". Ноль значит "метки нет"
+// (например запись создана тем, кто её не ставит) — печатаем прочерки,
+// а не 1980 год: выдуманная дата хуже честного "неизвестно".
+static int exfat_fmt_mtime(uint32_t ts, char* out) {
+    // ВНИМАНИЕ: возвращаем ДЛИНУ СТРОКИ, без нулевого байта. Первая версия
+    // возвращала 16 при 15 символах, и лишний ноль уезжал в середину
+    // буфера листинга — обрывал вывод на первой же записи без метки
+    // времени (поймано на железе сразу). Ширина подогнана под реальную
+    // дату "2026-09-05 13:49" (16 знаков), чтобы столбцы не разъезжались.
+    if (ts == 0) { my_strcpy(out, "---------- --:--"); return 16; }
+    uint32_t sec2 = ts & 0x1F, mn = (ts >> 5) & 0x3F, hh = (ts >> 11) & 0x1F;
+    uint32_t dd = (ts >> 16) & 0x1F, mo = (ts >> 21) & 0x0F, yr = ((ts >> 25) & 0x7F) + 1980;
+    (void)sec2;
+    int n = 0;
+    char rev[8]; int r = 0; uint32_t y = yr;
+    while (y > 0) { rev[r++] = (char)('0' + (y % 10)); y /= 10; }
+    while (r > 0) out[n++] = rev[--r];
+    out[n++] = '-'; n += exfat_fmt_dec2(mo, out + n);
+    out[n++] = '-'; n += exfat_fmt_dec2(dd, out + n);
+    out[n++] = ' '; n += exfat_fmt_dec2(hh, out + n);
+    out[n++] = ':'; n += exfat_fmt_dec2(mn, out + n);
+    out[n] = '\0';
+    return n;
+}
+
+bool exfat_format_dir_listing(EXFAT_Instance* fs, uint32_t dir_cluster, char* out_buffer, uint32_t max_len,
+                              const ExfatListOpts* opts) {
     out_buffer[0] = '\0';
     if (max_len < 300) return false;
     if (max_len > EXFAT_MAX_IO_CHUNK) max_len = EXFAT_MAX_IO_CHUNK;
@@ -1041,6 +1129,50 @@ bool exfat_format_dir_listing(EXFAT_Instance* fs, uint32_t dir_cluster, char* ou
     while (exfat_next_dir_entry(&cur, &e)) {
         if (offset > max_len - 300) { truncated = true; break; }
 
+        if (opts != nullptr && opts->long_format) {
+            // Формат: "d rw- 12.4M 2026-11-20 16:30 имя". Права первыми —
+            // в длинном листинге их и ищут глазами в первую очередь.
+            staging[offset++] = e.is_dir ? 'd' : '-';
+            staging[offset++] = ' ';
+            char rights[4] = {'-', '-', '-', '\0'};
+            if (opts->rights_cb && !opts->rights_cb(opts->ctx, e.name, e.is_dir, rights)) {
+                // Запись скрыта целиком: откатываем два уже записанных
+                // символа (тип и пробел) и идём дальше, как будто её нет.
+                offset -= 2;
+                continue;
+            }
+            my_strcpy(staging + offset, rights); offset += 3;
+            staging[offset++] = ' ';
+            char sz[24];
+            int szn = opts->human_size ? exfat_fmt_human(e.is_dir ? 0 : e.data_length, sz) : 0;
+            if (!opts->human_size) {
+                uint64_t v = e.is_dir ? 0 : e.data_length;
+                char rev[24]; int r = 0;
+                if (v == 0) rev[r++] = '0';
+                while (v > 0) { rev[r++] = (char)('0' + (v % 10)); v /= 10; }
+                szn = 0; while (r > 0) sz[szn++] = rev[--r];
+                sz[szn] = '\0';
+            }
+            // Выравниваем размер по правому краю в 8 колонок — иначе
+            // читать столбец глазами невозможно.
+            for (int pad = szn; pad < 8; pad++) staging[offset++] = ' ';
+            my_strcpy(staging + offset, sz); offset += szn;
+            staging[offset++] = ' ';
+            char ts[20];
+            int tn = exfat_fmt_mtime(e.mtime, ts);
+            my_strcpy(staging + offset, ts); offset += tn;
+            staging[offset++] = ' ';
+            my_strcpy(staging + offset, e.name); offset += my_strlen(e.name);
+            my_strcpy(staging + offset, "\n"); offset += 1;
+            continue;
+        }
+
+        // Короткий формат: секретное прячем так же, как в длинном — иначе
+        // достаточно было бы `ls` без флагов, чтобы увидеть имена.
+        if (opts != nullptr && opts->rights_cb != nullptr) {
+            char probe[4];
+            if (!opts->rights_cb(opts->ctx, e.name, e.is_dir, probe)) continue;
+        }
         const char* type_str = e.is_dir ? " [DIR] " : " [FAT] ";
         my_strcpy(staging + offset, type_str); offset += my_strlen(type_str);
         my_strcpy(staging + offset, e.name); offset += my_strlen(e.name);
@@ -1171,7 +1303,7 @@ static uint32_t read_extent(EXFAT_Instance* fs, uint32_t first_cluster, bool no_
                 if (whole > left_in_cluster) whole = left_in_cluster;
             }
             if (whole > fs->max_sectors_per_io) whole = fs->max_sectors_per_io;
-            g_exfat_io_tag = EXFAT_IO_READ_EXTENT;
+            ExfatIoTagScope io_tag_9(EXFAT_IO_READ_EXTENT); // issuse.txt №63: ставим и ВОЗВРАЩАЕМ
             if (!fs->read_blocks(sector, whole, out_buffer + copied)) break;
             take = whole * EXFAT_SECTOR_SIZE;
             copied += take;
@@ -1193,7 +1325,7 @@ static uint32_t read_extent(EXFAT_Instance* fs, uint32_t first_cluster, bool no_
         }
 
         // Медленный путь — только для неполного начала/хвоста сектора.
-        g_exfat_io_tag = EXFAT_IO_READ_EXTENT;
+        ExfatIoTagScope io_tag_10(EXFAT_IO_READ_EXTENT); // issuse.txt №63: ставим и ВОЗВРАЩАЕМ
         if (!fs->read_blocks(sector, 1, sbuf)) break;
         uint32_t avail = EXFAT_SECTOR_SIZE - byte_in_sector;
         take = need < avail ? need : avail;
@@ -1390,7 +1522,7 @@ bool exfat_init(EXFAT_Instance* fs, block_read_fn read_func, block_write_fn writ
     fs->write_blocks = write_func;
 
     char sector_buf[512];
-    g_exfat_io_tag = EXFAT_IO_READ_EXTENT;
+    ExfatIoTagScope io_tag_11(EXFAT_IO_READ_EXTENT); // issuse.txt №63: ставим и ВОЗВРАЩАЕМ
     if (!fs->read_blocks(0, 1, sector_buf)) return false;
     ExfatBootSector* bs = (ExfatBootSector*)sector_buf;
 
@@ -1405,6 +1537,17 @@ bool exfat_init(EXFAT_Instance* fs, block_read_fn read_func, block_write_fn writ
     // для bytes_per_sector) — весь остальной код файла считает размер
     // сектора буквально 512 байт, а не читает его из тома.
     if (bs->bytes_per_sector_shift != 9) return false;
+    // ТОТ ЖЕ ОТКАЗ ДЛЯ ВТОРОГО СДВИГА. Поле тоже однобайтное и тоже с
+    // диска, а используется в `1u << shift` и `512u << shift` в восьми
+    // местах этого файла (размер кластера, адрес кластера в секторах,
+    // длина цепочки). Значение >= 32 — сдвиг на величину, не меньшую
+    // ширины типа, то есть неопределённое поведение; значения чуть меньше
+    // переполняют 32-битную арифметику и дают НЕВЕРНЫЕ адреса секторов,
+    // по которым потом идёт и чтение, и запись. Спецификация exFAT
+    // ограничивает сумму сдвигов: bytes_per_sector_shift +
+    // sectors_per_cluster_shift <= 25, а первый у нас жёстко равен 9 —
+    // значит второй не может быть больше 16.
+    if (bs->sectors_per_cluster_shift > 16) return false;
 
     fs->fat_offset_sectors = bs->fat_offset;
     fs->fat_length_sectors = bs->fat_length;
@@ -1589,7 +1732,7 @@ static bool bitmap_set_run(EXFAT_Instance* fs, uint32_t first_cluster, uint32_t 
         // считаем арифметически: сектор битмапа описывает 512*8 кластеров.
         uint32_t sector, byte_in_sector;
         if (!bitmap_sector_for_byte(fs, byte_index, &sector, &byte_in_sector)) return false;
-        g_exfat_io_tag = EXFAT_IO_BITMAP_SET;
+        ExfatIoTagScope io_tag_12(EXFAT_IO_BITMAP_SET); // issuse.txt №63: ставим и ВОЗВРАЩАЕМ
         if (!fs->read_blocks(sector, 1, buf)) return false;
 
         // Сколько кластеров прогона попадает в ЭТОТ сектор: до его конца
@@ -1611,7 +1754,7 @@ static bool bitmap_set_run(EXFAT_Instance* fs, uint32_t first_cluster, uint32_t 
             if (value && !was_set) { if (fs->free_clusters_hint > 0) fs->free_clusters_hint--; }
             else if (!value && was_set) { fs->free_clusters_hint++; }
         }
-        g_exfat_io_tag = EXFAT_IO_BITMAP_SET;
+        ExfatIoTagScope io_tag_13(EXFAT_IO_BITMAP_SET); // issuse.txt №63: ставим и ВОЗВРАЩАЕМ
         if (!fs->write_blocks(sector, 1, buf)) return false;
         i += take;
     }
@@ -1627,7 +1770,7 @@ static bool bitmap_set_bit(EXFAT_Instance* fs, uint32_t cluster, bool value) {
     uint32_t sector, byte_in_sector;
     if (!bitmap_sector_for_byte(fs, byte_index, &sector, &byte_in_sector)) return false;
     char buf[512];
-    g_exfat_io_tag = EXFAT_IO_BITMAP_SET;
+    ExfatIoTagScope io_tag_14(EXFAT_IO_BITMAP_SET); // issuse.txt №63: ставим и ВОЗВРАЩАЕМ
     if (!fs->read_blocks(sector, 1, buf)) return false;
     // Фаза 8 (`df`) — free_clusters_hint поддерживается инкрементально
     // ИМЕННО здесь: это единственная точка, через которую проходят ВСЕ
@@ -1638,12 +1781,210 @@ static bool bitmap_set_bit(EXFAT_Instance* fs, uint32_t cluster, bool value) {
     bool was_set = (buf[byte_in_sector] & (1 << (bit_index % 8))) != 0;
     if (value) buf[byte_in_sector] = (char)(buf[byte_in_sector] | (1 << (bit_index % 8)));
     else buf[byte_in_sector] = (char)(buf[byte_in_sector] & ~(1 << (bit_index % 8)));
-    g_exfat_io_tag = EXFAT_IO_BITMAP_SET;
+    ExfatIoTagScope io_tag_15(EXFAT_IO_BITMAP_SET); // issuse.txt №63: ставим и ВОЗВРАЩАЕМ
     if (!fs->write_blocks(sector, 1, buf)) return false;
     if (value && !was_set) { if (fs->free_clusters_hint > 0) fs->free_clusters_hint--; }
     else if (!value && was_set) { fs->free_clusters_hint++; }
     return true;
 }
+
+// ============================================================================
+// === ПРИНУДИТЕЛЬНАЯ ФИКСАЦИЯ НА НОСИТЕЛЬ (issuse.txt №76) ==================
+// ЗАЧЕМ. Длина файла в записи каталога пишется НЕ на каждое дописывание: она
+// помечается грязной и доходит до диска на границе резерва кластеров (резерв
+// адаптивный, 4-64 МБ) либо при любой операции с каталогом. Это сделано ради
+// скорости и соответствует эталону (в Linux fs/exfat тоже только
+// mark_inode_dirty, а до диска доходит на writeback).
+// Цена этого решения: при обрыве — а у нас аппаратный сторож перезагружает
+// плату при залипании шины — файл покажет длину от последнего сброса. Хвост
+// лежит на носителе физически, но из файла не виден, и его кластеры
+// становятся висящими (их возвращает fsck — как МЕСТО, не как данные).
+// До сих пор механизм сброса существовал, но вызвать его клиент не мог:
+// процесс, который пишет лог, был вынужден либо ждать границы резерва, либо
+// делать бессмысленный `ls` ради побочного эффекта. Теперь может сказать
+// прямо.
+// ПОРЯДОК ВНУТРИ ОБЯЗАТЕЛЕН: сначала данные (хвостовой сектор), потом длина.
+// Наоборот — значит на мгновение объявить длину, покрывающую байты, которых
+// на носителе ещё нет; обрыв в этот момент дал бы в файле мусор вместо
+// честной потери хвоста.
+bool exfat_sync(EXFAT_Instance* fs) {
+    bool ok = tail_cache_flush();          // 1. данные
+    if (g_file_loc.fs != nullptr && fs != nullptr && g_file_loc.fs != fs) {
+        // Кэш принадлежит ДРУГОМУ тому: его длину сбрасываем всё равно (иначе
+        // она осталась бы грязной неизвестно сколько), но честно скажем, что
+        // запрос пришёл не по адресу — вызывающий просил другой том.
+        if (!file_loc_flush_entry()) ok = false;
+        return ok;
+    }
+    if (!file_loc_flush_entry()) ok = false; // 2. длина
+    return ok;
+}
+
+// === ПРОХОД ВОЗВРАТА ВИСЯЩИХ КЛАСТЕРОВ (issuse.txt №76) =====================
+// ============================================================================
+// ЗАЧЕМ. Каждый сброс платы посреди записи оставляет кластеры помеченными
+// занятыми, но без записи в каталоге: exFAT журнала не имеет, а порядок
+// операций у нас намеренно выбран так, что при обрыве теряется МЕСТО, а не
+// данные (лишние занятые кластеры безопасны, обратная ошибка — нет). Вернуть
+// это место до сих пор было нечем: за 7 сбросов на 59-ГБ томе "занято"
+// выросло с 54 до 222 МБ при 12.4 МБ реальных файлов.
+//
+// ЧТО ДЕЛАЕТ. Строит множество ДОСТИЖИМЫХ кластеров (обход дерева каталогов от
+// корня плюс системные файлы) и сравнивает с битовой картой. Занято, но
+// недостижимо — сирота.
+//
+// ПОЧЕМУ ОКНАМИ. Полное множество достижимых кластеров для 59-ГБ тома это
+// 1.8 млн бит = 230 КБ в ОЗУ драйвера. Вместо этого идём окнами по 32 КБ
+// битовой карты (262144 кластера за окно) и повторяем обход дерева на каждое
+// окно. Обход читает только МЕТАДАННЫЕ, поэтому цена повтора невелика, а
+// потолок памяти фиксирован.
+//
+// ГЛАВНОЕ ПРАВИЛО БЕЗОПАСНОСТИ. Ошибка здесь не теряет место, а УНИЧТОЖАЕТ
+// ДАННЫЕ: освобождённый достижимый кластер будет выдан другому файлу. Поэтому
+// при ЛЮБОЙ аномалии обхода (отказ чтения, цикл в цепочке, переполнение стека
+// каталогов, обрыв каталога не по концу) результат объявляется НЕПОЛНЫМ и не
+// освобождается НИ ОДИН кластер, сколько бы сирот ни нашлось.
+// Отдельно: системные файлы (0x81 битовая карта, 0x82 таблица upcase) в обходе
+// записей НЕ ВСТРЕЧАЮТСЯ — exfat_next_dir_entry() отдаёт только наборы 0x85.
+// Их цепочки помечаются отдельным проходом по сырым записям корня; без этого
+// проход освободил бы саму битовую карту.
+constexpr uint32_t EXFAT_FSCK_WINDOW_BYTES = 32768;
+constexpr uint32_t EXFAT_FSCK_WINDOW_CLUSTERS = EXFAT_FSCK_WINDOW_BYTES * 8;
+constexpr int EXFAT_FSCK_DIR_STACK = 64;
+
+static uint8_t g_fsck_window[EXFAT_FSCK_WINDOW_BYTES];
+
+struct FsckWalkCtx {
+    EXFAT_Instance* fs;
+    uint32_t lo, hi;
+    bool complete;
+    uint32_t reachable;
+};
+
+static void fsck_mark(FsckWalkCtx* w, uint32_t cluster) {
+    w->reachable++;
+    if (cluster < w->lo || cluster >= w->hi) return;
+    uint32_t bit = cluster - w->lo;
+    g_fsck_window[bit / 8] = (uint8_t)(g_fsck_window[bit / 8] & ~(1u << (bit % 8)));
+}
+
+static void fsck_mark_chain(FsckWalkCtx* w, uint32_t first, bool no_fat_chain, uint64_t data_length) {
+    EXFAT_Instance* fs = w->fs;
+    if (first < 2 || first >= fs->cluster_count + 2) { w->complete = false; return; }
+    uint32_t bytes_per_cluster = EXFAT_SECTOR_SIZE << fs->sectors_per_cluster_shift;
+    if (no_fat_chain) {
+        uint64_t n = (data_length + bytes_per_cluster - 1) / bytes_per_cluster;
+        if (n == 0) n = 1;
+        if (first + n > (uint64_t)fs->cluster_count + 2) { w->complete = false; return; }
+        for (uint64_t i = 0; i < n; i++) fsck_mark(w, first + (uint32_t)i);
+        return;
+    }
+    uint32_t c = first;
+    uint32_t steps = 0;
+    while (true) {
+        fsck_mark(w, c);
+        if (++steps > fs->cluster_count) { w->complete = false; return; }
+        uint32_t next = fat_get_entry(fs, c);
+        if (!exfat_cluster_has_next(next)) return;
+        if (next >= fs->cluster_count + 2) { w->complete = false; return; }
+        c = next;
+    }
+}
+
+static void fsck_mark_system_files(FsckWalkCtx* w) {
+    DirCursor c;
+    dir_cursor_init(&c, w->fs, w->fs->root_cluster, false, 0);
+    uint32_t guard = 0;
+    while (true) {
+        uint8_t* slot = dir_cursor_current(&c);
+        if (!slot) return;
+        uint8_t t = slot[0];
+        if (t == 0x00) return;
+        if (t == 0x81 || t == 0x82) {
+            uint32_t fc = (uint32_t)slot[20] | ((uint32_t)slot[21] << 8)
+                        | ((uint32_t)slot[22] << 16) | ((uint32_t)slot[23] << 24);
+            uint64_t dl = 0;
+            for (int b = 0; b < 8; b++) dl |= ((uint64_t)slot[24 + b]) << (8 * b);
+            if (fc >= 2) fsck_mark_chain(w, fc, false, dl);
+        }
+        if (++guard > (1u << 20)) { w->complete = false; return; }
+        if (!dir_cursor_advance(&c)) return;
+    }
+}
+
+static void fsck_walk_tree(FsckWalkCtx* w) {
+    struct DirRef { uint32_t cluster; bool no_chain; uint64_t len; };
+    DirRef stack[EXFAT_FSCK_DIR_STACK];
+    int sp = 0;
+    fsck_mark_chain(w, w->fs->root_cluster, false, 0);
+    stack[sp].cluster = w->fs->root_cluster; stack[sp].no_chain = false; stack[sp].len = 0; sp++;
+    fsck_mark_system_files(w);
+
+    while (sp > 0) {
+        DirRef d = stack[--sp];
+        DirCursor cur;
+        dir_cursor_init(&cur, w->fs, d.cluster, d.no_chain, d.len);
+        ExfatDirEntry e;
+        e.end_of_dir = false;
+        while (exfat_next_dir_entry(&cur, &e)) {
+            if (!e.got_entry) break;
+            if (e.first_cluster >= 2) fsck_mark_chain(w, e.first_cluster, e.no_fat_chain, e.data_length);
+            if (e.is_dir && e.first_cluster >= 2) {
+                if (sp >= EXFAT_FSCK_DIR_STACK) { w->complete = false; continue; }
+                stack[sp].cluster = e.first_cluster; stack[sp].no_chain = e.no_fat_chain; stack[sp].len = e.data_length; sp++;
+            }
+        }
+        if (!e.end_of_dir) w->complete = false;
+    }
+}
+
+bool exfat_fsck(EXFAT_Instance* fs, bool do_free, ExfatFsckReport* rep) {
+    if (!fs || !rep) return false;
+    for (int i = 0; i < (int)sizeof(ExfatFsckReport); i++) ((char*)rep)[i] = 0;
+    if (fs->bitmap_cluster < 2 || fs->bitmap_size_bytes == 0) return false;
+    rep->bytes_per_cluster = EXFAT_SECTOR_SIZE << fs->sectors_per_cluster_shift;
+
+    tail_cache_flush();
+
+    bool complete = true;
+    for (uint32_t lo = 2; lo < fs->cluster_count + 2 && complete; lo += EXFAT_FSCK_WINDOW_CLUSTERS) {
+        uint32_t hi = lo + EXFAT_FSCK_WINDOW_CLUSTERS;
+        if (hi > fs->cluster_count + 2) hi = fs->cluster_count + 2;
+
+        uint32_t first_byte = (lo - 2) / 8;
+        uint32_t need_bytes = (hi - lo + 7) / 8;
+        for (uint32_t off = 0; off < need_bytes; off += EXFAT_SECTOR_SIZE) {
+            uint32_t sector, byte_in_sector;
+            if (!bitmap_sector_for_byte(fs, first_byte + off, &sector, &byte_in_sector)) { complete = false; break; }
+            char sbuf[EXFAT_SECTOR_SIZE];
+            ExfatIoTagScope io_tag_fsck(EXFAT_IO_BITMAP_SCAN);
+            if (!fs->read_blocks(sector, 1, sbuf)) { complete = false; break; }
+            uint32_t chunk = EXFAT_SECTOR_SIZE - byte_in_sector;
+            if (off + chunk > need_bytes) chunk = need_bytes - off;
+            for (uint32_t i = 0; i < chunk; i++) g_fsck_window[off + i] = (uint8_t)sbuf[byte_in_sector + i];
+        }
+        if (!complete) break;
+        for (uint32_t i = need_bytes; i < EXFAT_FSCK_WINDOW_BYTES; i++) g_fsck_window[i] = 0;
+
+        FsckWalkCtx w;
+        w.fs = fs; w.lo = lo; w.hi = hi; w.complete = true; w.reachable = 0;
+        fsck_walk_tree(&w);
+        if (!w.complete) complete = false;
+
+        for (uint32_t bit = 0; bit < hi - lo; bit++) {
+            if ((g_fsck_window[bit / 8] & (1u << (bit % 8))) == 0) continue;
+            rep->orphan_clusters++;
+            if (do_free && complete) {
+                if (bitmap_set_bit(fs, lo + bit, false)) rep->freed_clusters++;
+                else complete = false;
+            }
+        }
+        rep->scanned_clusters += hi - lo;
+    }
+    rep->complete = complete;
+    return complete;
+}
+
 
 // issuse.txt №45: возвращает false, если хотя бы один bitmap_set_bit()
 // провалился (сбой чтения/записи сектора битмапа) — раньше возврат
@@ -1697,7 +2038,7 @@ static bool bitmap_try_alloc_at(EXFAT_Instance* fs, uint32_t first_cluster, uint
         uint32_t sector, byte_in_sector;
         if (!bitmap_sector_for_byte(fs, byte_index, &sector, &byte_in_sector)) return false;
         if (sector != cached_sector) {
-            g_exfat_io_tag = EXFAT_IO_BITMAP_SET;
+            ExfatIoTagScope io_tag_16(EXFAT_IO_BITMAP_SET); // issuse.txt №63: ставим и ВОЗВРАЩАЕМ
             if (!fs->read_blocks(sector, 1, sector_buf)) return false;
             cached_sector = sector;
         }
@@ -1722,8 +2063,49 @@ static bool bitmap_try_alloc_at(EXFAT_Instance* fs, uint32_t first_cluster, uint
 // практике укладывается в 1-2 кластера — кэш сектора убирает единственную
 // реально дорогую часть). Возвращает первый кластер пробега или 0 (диск
 // заполнен / пробега такой длины нет).
+// Шаг 1 модели доступа — см. h/exfat.h. Хранится здесь, а не в драйвере,
+// потому что проверять надо в САМОЙ точке выделения: обходных путей к
+// кластерам несколько (дописывание, поток, создание каталога), и проверка
+// "перед командой" пропустила бы часть из них.
+static bool g_request_privileged = true;
+bool g_exfat_log_reserve_hit = false;
+
+void exfat_set_request_privileged(bool privileged) { g_request_privileged = privileged; }
+
+// Шаг 4: остаток предела ТЕКУЩЕГО звонящего. Указатель, а не копия: списать
+// надо в саму страницу учёта, которую читает root и видит пользователь.
+static volatile uint64_t* g_request_quota = nullptr;
+bool g_exfat_log_quota_hit = false;
+void exfat_set_request_quota(volatile uint64_t* remaining_slot) { g_request_quota = remaining_slot; }
+
 static uint32_t bitmap_alloc_run(EXFAT_Instance* fs, uint32_t num_clusters) {
     if (num_clusters == 0 || fs->bitmap_cluster < 2) return 0;
+
+    // ПРЕДЕЛ НА ПРОЦЕСС (шаг 4). Проверяем ДО резерва: человеку полезнее
+    // узнать "ты исчерпал свои 10 МБ", чем "на томе мало места" — это
+    // разные причины и разные действия.
+    if (g_request_quota != nullptr) {
+        uint64_t remaining = *g_request_quota;
+        if (remaining != FS_QUOTA_UNLIMITED) {
+            uint64_t need = (uint64_t)num_clusters * ((uint64_t)EXFAT_SECTOR_SIZE << fs->sectors_per_cluster_shift);
+            if (remaining < need) {
+                g_exfat_log_quota_hit = true;
+                return 0;
+            }
+            *g_request_quota = remaining - need;
+        }
+    }
+
+    // РЕЗЕРВ ПОД ROOT. Дешёво ровно потому, что счётчик свободных
+    // кластеров уже ведётся инкрементально (free_clusters_hint,
+    // поддерживается в bitmap_set_bit) — полный обход битмапа тут не нужен.
+    if (!g_request_privileged && fs->cluster_count > 0) {
+        uint64_t reserve = ((uint64_t)fs->cluster_count * EXFAT_ROOT_RESERVE_PERCENT) / 100u;
+        if ((uint64_t)fs->free_clusters_hint < reserve + (uint64_t)num_clusters) {
+            g_exfat_log_reserve_hit = true;
+            return 0;
+        }
+    }
 
     // bitmap_sector_for_byte() НЕЛЬЗЯ звать на каждый кластер: она на каждый
     // вызов заново идёт по FAT-цепочке от fs->bitmap_cluster, то есть делает
@@ -1752,7 +2134,7 @@ static uint32_t bitmap_alloc_run(EXFAT_Instance* fs, uint32_t num_clusters) {
 
         uint32_t sector, byte_in_sector;
         if (!bitmap_sector_for_byte(fs, byte_index, &sector, &byte_in_sector)) break;
-        g_exfat_io_tag = EXFAT_IO_BITMAP_SCAN;
+        ExfatIoTagScope io_tag_17(EXFAT_IO_BITMAP_SCAN); // issuse.txt №63: ставим и ВОЗВРАЩАЕМ
         if (!fs->read_blocks(sector, 1, sector_buf)) break;
 
         // Сколько кластеров описывает ОСТАТОК этого сектора.
@@ -1833,7 +2215,7 @@ static uint32_t count_free_clusters(EXFAT_Instance* fs) {
             uint32_t chunk = (remaining_bytes + EXFAT_SECTOR_SIZE - 1) / EXFAT_SECTOR_SIZE;
             chunk = exfat_local_chunk(fs, chunk); // sector_buf локальный, см. EXFAT_LOCAL_BUF_SECTORS
             if (chunk > sectors_per_cluster - sector_in_cluster) chunk = sectors_per_cluster - sector_in_cluster;
-            g_exfat_io_tag = EXFAT_IO_COUNT_FREE;
+            ExfatIoTagScope io_tag_18(EXFAT_IO_COUNT_FREE); // issuse.txt №63: ставим и ВОЗВРАЩАЕМ
             if (chunk == 0 || !fs->read_blocks(cluster_to_sector(fs, cur_cluster) + sector_in_cluster, chunk, sector_buf)) {
                 sectors_loaded = 0;
                 goto done;
@@ -1936,7 +2318,7 @@ static bool write_extent_data(EXFAT_Instance* fs, uint32_t first_cluster, const 
         uint32_t full_sectors = remaining / EXFAT_SECTOR_SIZE;
         if (full_sectors > 0) {
             uint32_t chunk_sectors = full_sectors > fs->max_sectors_per_io ? fs->max_sectors_per_io : full_sectors;
-            g_exfat_io_tag = EXFAT_IO_STREAM_WRITE;
+            ExfatIoTagScope io_tag_19(EXFAT_IO_STREAM_WRITE); // issuse.txt №63: ставим и ВОЗВРАЩАЕМ
             if (!fs->write_blocks(sector, chunk_sectors, p)) return false;
             uint32_t chunk_bytes = chunk_sectors * EXFAT_SECTOR_SIZE;
             p += chunk_bytes;
@@ -1946,7 +2328,7 @@ static bool write_extent_data(EXFAT_Instance* fs, uint32_t first_cluster, const 
         }
         for (uint32_t i = 0; i < remaining; i++) pad_buf[i] = p[i];
         for (uint32_t i = remaining; i < EXFAT_SECTOR_SIZE; i++) pad_buf[i] = 0;
-        g_exfat_io_tag = EXFAT_IO_STREAM_WRITE;
+        ExfatIoTagScope io_tag_20(EXFAT_IO_STREAM_WRITE); // issuse.txt №63: ставим и ВОЗВРАЩАЕМ
         if (!fs->write_blocks(sector, 1, pad_buf)) return false;
         remaining = 0;
     }
@@ -1960,6 +2342,10 @@ static bool write_extent_data(EXFAT_Instance* fs, uint32_t first_cluster, const 
 // читаются, правятся и пишутся обратно.
 static bool write_extent_at(EXFAT_Instance* fs, uint32_t first_cluster, uint64_t offset,
                             const char* data, uint32_t len) {
+    // issuse.txt №63: главный путь записи при дописывании НЕ СТАВИЛ тега
+    // вовсе и попадал под STREAM_WRITE лишь случайно — если перед ним
+    // успевал сработать tail_cache_get/tail_cache_flush.
+    ExfatIoTagScope io_tag_write_extent(EXFAT_IO_STREAM_WRITE);
     uint32_t sector = cluster_to_sector(fs, first_cluster) + (uint32_t)(offset / EXFAT_SECTOR_SIZE);
     uint32_t in_sec = (uint32_t)(offset % EXFAT_SECTOR_SIZE);
     const char* p = data;
@@ -1977,7 +2363,7 @@ static bool write_extent_at(EXFAT_Instance* fs, uint32_t first_cluster, uint64_t
     while (remaining >= EXFAT_SECTOR_SIZE) {
         uint32_t chunk = remaining / EXFAT_SECTOR_SIZE;
         if (chunk > fs->max_sectors_per_io) chunk = fs->max_sectors_per_io;
-        g_exfat_io_tag = EXFAT_IO_STREAM_WRITE;
+        ExfatIoTagScope io_tag_21(EXFAT_IO_STREAM_WRITE); // issuse.txt №63: ставим и ВОЗВРАЩАЕМ
         if (!fs->write_blocks(sector, chunk, p)) return false;
         uint32_t b = chunk * EXFAT_SECTOR_SIZE;
         p += b; remaining -= b; sector += chunk;
@@ -2004,9 +2390,9 @@ static bool copy_extent(EXFAT_Instance* fs, uint32_t src_first, uint32_t dst_fir
     uint64_t sectors = (bytes + EXFAT_SECTOR_SIZE - 1) / EXFAT_SECTOR_SIZE;
     while (sectors > 0) {
         uint32_t chunk = exfat_copy_chunk(fs, sectors > 0xFFFFFFFFull ? 0xFFFFFFFFu : (uint32_t)sectors); // cp_buf статический, см. EXFAT_COPY_BUF_SECTORS
-        g_exfat_io_tag = EXFAT_IO_READ_EXTENT;
+        ExfatIoTagScope io_tag_22(EXFAT_IO_READ_EXTENT); // issuse.txt №63: ставим и ВОЗВРАЩАЕМ
         if (!fs->read_blocks(src, chunk, cp_buf)) return false;
-        g_exfat_io_tag = EXFAT_IO_READ_EXTENT;
+        ExfatIoTagScope io_tag_23(EXFAT_IO_READ_EXTENT); // issuse.txt №63: ставим и ВОЗВРАЩАЕМ
         if (!fs->write_blocks(dst, chunk, cp_buf)) return false;
         src += chunk; dst += chunk; sectors -= chunk;
     }
@@ -2208,7 +2594,7 @@ static bool exfat_zero_cluster(EXFAT_Instance* fs, uint32_t cluster) {
     uint32_t remaining = sectors_per_cluster;
     while (remaining > 0) {
         uint32_t chunk = exfat_local_chunk(fs, remaining); // zero_buf локальный
-        g_exfat_io_tag = EXFAT_IO_ENTRY_WRITE;
+        ExfatIoTagScope io_tag_24(EXFAT_IO_ENTRY_WRITE); // issuse.txt №63: ставим и ВОЗВРАЩАЕМ
         if (!fs->write_blocks(sec, chunk, zero_buf)) return false;
         sec += chunk;
         remaining -= chunk;
@@ -2910,7 +3296,7 @@ bool exfat_mkdir(EXFAT_Instance* fs, const char* path, bool* out_existed) {
     uint32_t remaining = sectors_per_cluster;
     while (remaining > 0) {
         uint32_t chunk = exfat_local_chunk(fs, remaining); // zero_buf локальный
-        g_exfat_io_tag = EXFAT_IO_ENTRY_WRITE;
+        ExfatIoTagScope io_tag_25(EXFAT_IO_ENTRY_WRITE); // issuse.txt №63: ставим и ВОЗВРАЩАЕМ
         if (!fs->write_blocks(sec, chunk, zero_buf)) { bitmap_free_run(fs, new_clus, 1); return false; }
         sec += chunk;
         remaining -= chunk;

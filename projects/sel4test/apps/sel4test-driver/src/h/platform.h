@@ -166,7 +166,29 @@ constexpr const char* PATH_NET_UDP_LOG   = "/root/net_udp.log";
 constexpr const char* PATH_WIFI_FW       = "/conf/wifi_conf/wifi_fw.bin";
 constexpr const char* PATH_WIFI_NVRAM    = "/conf/wifi_conf/wifi_nvram.txt";
 constexpr const char* PATH_WIFI_CLM      = "/conf/wifi_conf/wifi_clm.bin"; // regulatory/channel-таблица, см. brcmf_c_process_clm_blob()
-constexpr const char* PATH_WIFI_PQW      = "/conf/wifi_conf/pqw.txt"; // знакомые сети: строки "имясети|пароль"
+constexpr const char* PATH_WIFI_PQW      = "/conf/wifi_conf/pqw.txt"; // знакомые сети, строки "имясети|секрет"
+// ФОРМАТ ПОЛЯ СЕКРЕТА в PATH_WIFI_PQW. Новые записи хранят НЕ пароль, а PMK:
+// "#" плюс 64 шестнадцатеричных символа (32 байта). Старые записи с паролем
+// открытым текстом читаются по-прежнему и при первом успешном подключении
+// заменяются на PMK автоматически.
+// ПОЧЕМУ ЭТО ОДНОЗНАЧНО, а не эвристика: парольная фраза WPA2 по стандарту
+// 8..63 печатных символа, то есть поле длиной 65 паролем быть НЕ МОЖЕТ ни при
+// каком вводе. Признак — ровно длина 65 и '#' в начале.
+// ЧЕСТНАЯ ЦЕНА: PMK считается от пароля И ИМЕНИ СЕТИ. Переименуют точку
+// доступа — запись перестанет работать, и это не ошибка, а свойство: придётся
+// один раз ввести пароль заново.
+constexpr int WIFI_PMK_HEX_FIELD_LEN = 65; // '#' + 64 hex
+constexpr int WIFI_PMK_BYTES         = 32;
+// Автозапуск Wi-Fi при загрузке. ФАЙЛА ПО УМОЛЧАНИЮ НЕТ, и это осознанно:
+// пока его нет, поведение системы ровно прежнее (Wi-Fi поднимается только
+// руками). Если файл есть — шелл перед первым приглашением сам поднимает
+// драйвер и входит в указанную сеть, пароль берёт из PATH_WIFI_PQW. Нужно
+// это ради автономности: плата умеет перезагружаться сама (см. issuse.txt
+// №76), и без автозапуска после такой перезагрузки сеть не вернётся,
+// сколько бы авто-переподключений драйвер ни умел.
+// Формат: первая строка без '#' — "имясети" либо "имясети -o" (сеть без
+// пароля). Остальные строки игнорируются.
+constexpr const char* PATH_WIFI_AUTOSTART = "/etc/wifi_auto.conf";
 
 // CLM blob download ("clmload" iovar, см. brcmf_c_download()/brcmf_c_process_clm_blob()
 // в эталоне) — без него регуляторная таблица прошивки пуста, и даже валидный
@@ -452,6 +474,22 @@ constexpr uintptr_t PLAT_GPIO_VADDR         = 0x20001d000ULL;
 constexpr uintptr_t PLAT_PM_PADDR           = 0xfe100000ULL;     // страница, кратная 0x1000 — МЕЖДУ MBOX (0xfe00b000) и GPIO (0xfe200000) в физическом порядке, аллоцировать СТРОГО между ними (см. alloc_device_frame()/watermark)
 constexpr uintptr_t PLAT_PM_VADDR           = 0x20001e000ULL;
 constexpr uintptr_t PM_RSTC_OFFSET          = 0x1c;
+// PM_RSTS — ПРИЧИНА ПОСЛЕДНЕГО СБРОСА. Добавлено 2026-11-20 по issuse.txt
+// №76: в журнале сброс от сторожа НЕОТЛИЧИМ от подачи питания, и вся
+// статистика "один сброс на N МБ" опиралась на предположение, что сбрасывает
+// именно сторож. Регистр это предположение проверяет.
+// ПРОВЕРЕНО НА ЖЕЛЕЗЕ 2026-11-20 двумя опытами, и эталон (bcm2835_wdt.c,
+// bcm2835_wdt_get_bootstatus) здесь НЕ ПОДОШЁЛ:
+//   цикл питания          -> 0x00001000 (ровно HADPOR);
+//   перезагрузка сторожем -> 0x00000000 (HADWRH НЕ выставляется).
+// Различаем по факту: HADPOR есть — питание включали; регистр нулевой —
+// сброс без снятия питания (сторож/reboot). HADWRH оставлен для справки,
+// на этом SoC он не наблюдался.
+// Писать в PM_RSTS НЕЛЬЗЯ без нужды: там же живут биты выбора раздела для
+// загрузчика. Мы только читаем.
+constexpr uintptr_t PM_RSTS_OFFSET          = 0x20;
+constexpr uint32_t  PM_RSTS_HADPOR          = 0x00001000u;
+constexpr uint32_t  PM_RSTS_HADWRH          = 0x00000040u;
 constexpr uintptr_t PM_WDOG_OFFSET          = 0x24;
 constexpr uint32_t  PM_PASSWORD             = 0x5a000000u;
 constexpr uint32_t  PM_WDOG_MAX_TICKS       = 0x000fffffu; // ~16с, аппаратный потолок одного взвода — см. bcm2835_wdt.c
@@ -715,6 +753,19 @@ constexpr uintptr_t PLAT_I2C1_VADDR = 0x200024000ULL;
 constexpr uintptr_t PLAT_DRIVER_STATE_ROOT_VADDR = 0x200023000ULL; // root-side, следующая свободная страница за PLAT_PCIE_RC_TYPE1_ROOT_VADDR
 constexpr uintptr_t PLAT_DRIVER_STATE_VADDR      = 0x200030000ULL; // drivers 1-5 (uart/timer/blk/net/wifi) — внутри той же 2MB-иерархии drv_pud/pd/pt, что PLAT_UART_VADDR и соседи
 
+// Страница политики доступа к ФС (шаг 1 модели доступа, см. h/fs_policy.h).
+// Отдельная от состояния драйверов: у той драйверы пишут (PARKED/BUSY), а
+// политику им дают ТОЛЬКО ДЛЯ ЧТЕНИЯ — иначе драйвер мог бы расширить права
+// звонящему, и проверка защищала бы лишь от честных клиентов. Физическая
+// страница одна, адреса разные, потому что у usb_driver своё 2MB-окно.
+constexpr uintptr_t PLAT_FS_POLICY_ROOT_VADDR = 0x200025000ULL; // root-side (RW), следующая свободная за PLAT_I2C1_VADDR
+constexpr uintptr_t PLAT_FS_POLICY_VADDR      = 0x200031000ULL; // blk_driver (RO), сразу за PLAT_DRIVER_STATE_VADDR
+// Страница УЧЁТА предела на процесс (шаг 4). Отдельная от политики и с
+// другими правами: эту драйверы ПИШУТ (см. h/fs_policy.h, почему нельзя
+// держать счётчик в странице политики).
+constexpr uintptr_t PLAT_FS_QUOTA_ROOT_VADDR  = 0x200026000ULL; // root (RW)
+constexpr uintptr_t PLAT_FS_QUOTA_VADDR       = 0x200032000ULL; // blk_driver (RW)
+
 // USB (Фаза 14) — отдельное, СОБСТВЕННОЕ 2MB-окно usb_driver'а (не тот же
 // регион, что UART/EMMC/GENET/... выше). Изначально рассчитывалось на 1MB
 // MMIO (см. RPI4_XHCI_SIZE выше — с тех пор исправлено на реальные 4KB,
@@ -736,6 +787,9 @@ constexpr uintptr_t PLAT_PCIE_CFG_DATA_USB_VADDR = 0x201003000ULL; // issuse.txt
 // usb_driver своё, отдельное 2MB-окно (см. комментарий над PLAT_XHCI_VADDR)
 // — значит и свой адрес внутри него. Физическая страница ОДНА И ТА ЖЕ.
 constexpr uintptr_t PLAT_DRIVER_STATE_USB_VADDR  = 0x201004000ULL;
+// Та же страница политики, что PLAT_FS_POLICY_VADDR, в окне usb_driver'а.
+constexpr uintptr_t PLAT_FS_POLICY_USB_VADDR     = 0x201005000ULL;
+constexpr uintptr_t PLAT_FS_QUOTA_USB_VADDR      = 0x201006000ULL; // та же страница учёта в окне usb_driver
 
 // Приватные некэшируемые DMA-страницы usb_driver'а, сразу после MMIO-окна
 // (0x201000000 + 0x100000 = 0x201100000), в ТОМ ЖЕ 2MB-окне — та же схема,
@@ -760,6 +814,14 @@ constexpr uintptr_t PLAT_DRIVER_STATE_USB_VADDR  = 0x201004000ULL;
 // предполагал запас сверх USB_MAX_DEVICES под сами хабы, просто массив
 // не был соразмерен.
 constexpr int USB_MAX_DEVICES        = 8;
+// Максимум downstream-портов, который мы готовы обслуживать у одного хаба.
+// Это НЕ оптимизация, а ограничение диапазона недоверенного поля: bNbrPorts
+// в Hub Descriptor однобайтный и приходит от устройства, а циклы по портам
+// в usb_driver ведутся в uint8_t — значение ровно 255 заворачивало счётчик
+// и делало цикл вечным (клин драйвера, который сторож не ловит, потому что
+// прогресс при этом двигается). У реальных хабов портов 4-7; больше 15 не
+// бывает. Превышение ограничивается и печатается в журнал, а не молчит.
+constexpr uint8_t USB_HUB_MAX_PORTS  = 15;
 constexpr int USB_MAX_SLOTS_ENABLED  = 8;
 
 constexpr uintptr_t PLAT_XHCI_DCBAA_VADDR       = 0x201100000ULL; // Device Context Base Address Array
@@ -768,7 +830,7 @@ constexpr uintptr_t PLAT_XHCI_ERST_VADDR        = 0x201102000ULL; // Event Ring 
 // одной на xHCI Slot ID, см. devctx_paddr_for()/usb_driver.cpp) — раньше
 // был единственный слот (см. историю в ROADMAP.md), Фаза 15 требует по
 // странице на каждый одновременно активный Slot ID.
-constexpr uintptr_t PLAT_XHCI_DEVCTX_VADDR      = 0x201104000ULL; // + slot_id*0x1000, slot_id < USB_MAX_SLOTS_ENABLED
+constexpr uintptr_t PLAT_XHCI_DEVCTX_VADDR      = 0x201104000ULL; // + (slot_id-1)*0x1000, slot_id = 1..USB_MAX_SLOTS_ENABLED (см. devctx_page_index в usb_driver.cpp: контроллер выдаёт Slot ID с единицы)
 constexpr uintptr_t PLAT_XHCI_INPUTCTX_VADDR    = 0x20110C000ULL; // Input Context — по-прежнему ОДИН общий (транзитный буфер, один слот единовременно)
 constexpr uintptr_t PLAT_XHCI_SCRATCHPAD_ARR_VADDR  = 0x20110D000ULL; // Scratchpad Buffer Array (указатели) — общий, контроллерный уровень
 constexpr uintptr_t PLAT_XHCI_SCRATCHPAD_BUF_VADDR  = 0x20110E000ULL; // первая из подряд идущих scratchpad-страниц (до USB_MAX_SCRATCHPAD_PAGES)
@@ -1705,6 +1767,24 @@ constexpr uint32_t BRCMF_C_SET_INFRA    = 20;  // fwil.h — режим инте
 constexpr uint32_t BRCMF_C_SET_PM       = 86;  // fwil.h — power-management режим (PM_OFF=0/PM_FAST=2, defs.h)
 constexpr uint32_t BRCMF_C_SET_SSID     = 26;  // fwil.h — raw dcmd, fallback-путь join (не используется, есть iovar "join")
 constexpr uint32_t BRCMF_C_SET_WSEC_PMK = 268; // fwil.h — raw dcmd, отправка готового 32-байтного PMK
+constexpr uint32_t BRCMF_C_DISASSOC     = 52;  // fwil.h — разорвать ассоциацию по своей воле (`wifi disconnect`). Payload — struct brcmf_scb_val_le, ровно как в эталоне (cfg80211.c: brcmf_link_down()/brcmf_cfg80211_disconnect()), НЕ пустой запрос.
+constexpr uint32_t BRCMF_C_GET_BSSID    = 23;  // fwil.h — MAC точки доступа, к которой мы ассоциированы (эталон: brcmf_fil_cmd_data_get(..., profile->bssid, ETH_ALEN), 6 байт)
+constexpr uint32_t BRCMF_C_GET_RSSI     = 127; // fwil.h — уровень сигнала в dBm, тот же brcmf_scb_val_le (эталон: brcmf_cfg80211_get_station(), знаковое поле val)
+
+// struct brcmf_scb_val_le (fwil_types.h): val(le32) + ea[6]. На провод уходит
+// 12 БАЙТ, А НЕ 10: эталон передаёт sizeof(), а у структуры выравнивание 4 из-за
+// __le32, то есть два байта хвостового паддинга. ПРОВЕРЕНО НА ЖЕЛЕЗЕ 2026-11-20:
+// с длиной 10 прошивка отвечает status=0xfffffffe (BCME_BADARG) и на GET_RSSI, и
+// на DISASSOC — запрос просто не принимается.
+// У DISASSOC ea зануляется, а val — код причины 802.11; у GET_RSSI это буфер
+// ОТВЕТА, и val приходит знаковым (dBm).
+constexpr uint32_t BRCMF_SCB_VAL_LE_LEN = 12;
+constexpr uint32_t WLAN_REASON_DEAUTH_LEAVING = 3; // ieee80211.h — "станция уходит", ровно его шлёт эталон при штатном disconnect
+
+// Открытая сеть (без пароля): wpa_auth=0/wsec=0 — это НЕ "забыли выставить",
+// а явные значения эталона (brcmu_wifi.h: WPA_AUTH_DISABLED, брешь wsec=0).
+constexpr uint32_t WPA_AUTH_DISABLED      = 0x0000u;
+constexpr uint32_t WSEC_NONE              = 0x0000u;
 
 // wsec/wpa_auth биты (brcmu_wifi.h) — итоговое значение wpa_auth, которое
 // реально "приживается" после brcmf_set_key_mgmt() в эталоне — 0x80 (одна
@@ -1784,11 +1864,81 @@ constexpr uint32_t BRCMF_EXT_JOIN_PARAMS_LE_LEN =
 //   - TX/RX-мейлбокс+канарейка (ещё одна страница): net_driver/wifi_driver RW
 //     (оба и пишут, и читают — consumer сам обнуляет длину как сигнал "забрал",
 //     honest read-only тут недостижим).
+// =====================================================================
+// Команды, которые шелл посылает wifi_driver'у по IPC (MR0). Жили локально
+// в wifi_driver.cpp, а шелл подставлял голые числа с комментарием рядом —
+// при добавлении шестой и седьмой команды это перестало быть безобидным:
+// договор двух процессов обязан стоять в ОДНОМ месте, иначе рассинхрон
+// чисел компилятор не поймает. MR1 у ЛЮБОЙ команды — бит "-l"
+// (подробный лог драйвера на время её выполнения), драйвер читает его
+// безусловно.
+// =====================================================================
+// Команда IPC от шелла (см. shell.cpp `wifiprobe`): отдать последние
+// сохранённые значения CMD5/CMD52.
+constexpr uint32_t WIFI_CMD_PROBE_STATUS = 1;
+// Команда IPC от шелла (см. shell.cpp `wifi connect <ssid> <pass>`,
+// Милстоун 4.4) — SSID/пароль передаются через разделяемую SHM (та же
+// физическая память, что и SYS_READ_FILE в Милстоуне 4.2), т.к. не влезают
+// в message registers. Офсеты (WIFI_SHM_SSID_*/PASS_*) теперь в h/platform.h,
+// на 5-й выделенной странице — раньше жили локально здесь на 8192-8296,
+// что оказалось ВНУТРИ зарезервированного staging-буфера blk_driver'а
+// (SYS_WRITE_FILE зануляет 8192-12287 при каждой записи файла) — живой баг,
+// см. situation.txt.
+constexpr uint32_t WIFI_CMD_CONNECT = 2;
+// Команда IPC от шелла ("wifi scan") — переиспользует диагностический
+// слепой escan, уже built и проверенный внутри wifi_connect() (Милстоун 4.4):
+// не декодирует список SSID/BSS из BRCMF_E_ESCAN_RESULT (это отдельная,
+// более крупная задача — парсинг wl_escan_result_t/bss_info), только
+// сообщает, сколько событий вообще пришло за окно ожидания — этого хватает,
+// чтобы отличить "радио работает" от "радио молчит".
+constexpr uint32_t WIFI_CMD_SCAN = 3;
+// Фаза 6.1 (продолжение, см. ROADMAP.md): "вызови у себя
+// seL4_BenchmarkResetLog() и ответь" — root не может включить учёт
+// benchmark utilisation на чужом ядре сам (per-core состояние в ядре),
+// просит wifi_driver сделать это самому, на своём текущем ядре.
+constexpr uint32_t WIFI_CMD_BENCHMARK_RESET = 4;
+// Пара к WIFI_CMD_BENCHMARK_RESET выше — см. h/common.h/SYS_BENCHMARK_FINALIZE_LOCAL.
+constexpr uint32_t WIFI_CMD_BENCHMARK_FINALIZE = 5;
+// `wifi disconnect` — уйти из сети по своей воле, НЕ убивая драйвер (в
+// отличие от `wifi stop`): прошивке уходит BRCMF_C_DISASSOC, линк гасится,
+// а авто-переподключение ВЫКЛЮЧАЕТСЯ — иначе драйвер немедленно вернул бы
+// нас обратно в сеть, из которой человек только что попросил выйти.
+// Ответ: MR0=0 успех / 1 нет ассоциации / 2 прошивка не приняла команду.
+constexpr uint32_t WIFI_CMD_DISCONNECT = 6;
+// Качество связи для `wifi status` — то, что можно спросить ТОЛЬКО у
+// прошивки и только будучи ассоциированным: RSSI (dBm), BSSID точки
+// доступа, канал. Плюс состояние авто-переподключения, которое знает
+// только драйвер. Отдельная команда, а не поля в WIFI_CMD_PROBE_STATUS:
+// та обязана оставаться мгновенной (готовые значения из памяти), а эта
+// делает три реальных обращения к прошивке и может занять секунды.
+// Ответ: MR0=статус(0 ок/1 нет линка/2 прошивка не ответила ни на один
+// запрос), MR1=rssi (ЗНАКОВЫЙ int32 в dBm, уехал как uint32), MR2=первые
+// 4 байта BSSID, MR3=последние 2, MR4=канал, MR5=авто-переподключение
+// (0 выключено командой `wifi disconnect` / 1 включено и креды есть, связь
+// вернётся сама / 2 включено, но успешных подключений ещё не было —
+// восстанавливать нечего), MR6=попыток в текущей серии, MR7=сколько раз
+// драйвер уже вернул связь сам, MR8=маска достоверности полей
+// (бит0 rssi, бит1 BSSID, бит2 канал) — прошивка может ответить на часть
+// запросов, и печатать ноль как настоящее значение нельзя.
+constexpr uint32_t WIFI_CMD_LINK_INFO = 7;
+// "-l" для "wifi start"/"wifi restart" (см. shell.cpp) — фоновый bring-up
+// (Милстоуны 4.1-4.3) запускается прямо в main(), ДО того как шелл вообще
+// может послать какую-либо WIFI_CMD_* команду, поэтому бит подробности для
+// НЕГО передаётся через SHM (WIFI_SHM_VERBOSE_OFFSET, h/platform.h), а не
+// через IPC-команду.
+
 constexpr uint32_t WIFI_SHM_SSID_LEN_OFFSET   = 16384; // 4 байта
 constexpr uint32_t WIFI_SHM_SSID_OFFSET       = 16388; // 32 байта, до 16420
 constexpr uint32_t WIFI_SHM_PASS_LEN_OFFSET   = 16420; // 4 байта
 constexpr uint32_t WIFI_SHM_PASS_OFFSET       = 16424; // 64 байта, до 16488
 constexpr uint32_t WIFI_SHM_VERBOSE_OFFSET    = 16488; // 1 байт — "-l" для фонового bring-up при "wifi start"
+// 1 байт: 0 — в поле пароля лежит ПАРОЛЬ (строка), 1 — лежат 32 СЫРЫХ БАЙТА
+// PMK, и PBKDF2 делать НЕ надо (он уже сделан когда-то раньше). Нужен затем,
+// чтобы на карте не лежал пароль открытым текстом: прошивке нужен только PMK
+// (SET_WSEC_PMK), а он привязан к ОДНОМУ SSID и не раскрывает пароль, который
+// человек мог переиспользовать. Отличить PMK от пароля по одной длине нельзя —
+// 32-символьный пароль законен, поэтому признак отдельным байтом.
+constexpr uint32_t WIFI_SHM_PASS_IS_PMK_OFFSET = 16489; // 1 байт
 
 // Link-state — своя страница (20480-24575), read-only для net_driver/shell.
 // issuse.txt ("без арбитража записи" — расследовано, реальной гонки нет):
@@ -1817,6 +1967,8 @@ constexpr uint32_t WIFI_LINK_REASON_SYS_STOP_WIFI  = 4; // ручной "wifi st
 constexpr uint32_t WIFI_LINK_REASON_DEAUTH         = 5; // точка доступа отключила нас (BRCMF_E_DEAUTH/_IND)
 constexpr uint32_t WIFI_LINK_REASON_DISASSOC       = 6; // разассоциация (BRCMF_E_DISASSOC/_IND)
 constexpr uint32_t WIFI_LINK_REASON_LINK_DOWN      = 7; // BRCMF_E_LINK с флагом "линк опущен"
+constexpr uint32_t WIFI_LINK_REASON_RECONNECT_OK    = 8; // линк поднят САМИМ драйвером без участия человека (авто-переподключение)
+constexpr uint32_t WIFI_LINK_REASON_USER_DISCONNECT = 9; // `wifi disconnect` — ушли сами, авто-переподключение при этом ВЫКЛЮЧАЕТСЯ
 
 // TX/RX-мейлбокс + канарейка — своя страница (24576-28671), RW для net_driver
 // И wifi_driver (двусторонний обмен, см. комментарий выше).
@@ -1940,7 +2092,22 @@ constexpr int SHM_TOTAL_PAGES = SHM_DYNAMIC_FIRST_PAGE + SHM_VFS_PAYLOAD_PAGES +
 // последнего драйверы и вынуждены были копировать текст в свой приватный
 // staging, чтобы DMA не затёр его на лету. Теперь нагрузка живёт в
 // собственной области, которой не касается никакой DMA.
+// Размер ВСЕЙ карты SHM в байтах. ЖИВЁТ ТОЛЬКО ЗДЕСЬ, рядом с раскладкой.
+// РЕАЛЬНЫЙ БАГ, найденный на железе 2026-11-20: это число было продублировано
+// в shell.cpp как "#define SHM_TOTAL_SIZE 16384" и отстало от раскладки, когда
+// полезная нагрузка VFS переехала на страницу 16 (65536). Вычисление ёмкости
+// вида "SHM_TOTAL_SIZE - VFS_PAYLOAD_OFFSET" стало ОТРИЦАТЕЛЬНЫМ, а
+// my_strlcpy() при cap <= 0 молча не копирует ничего — на диск уезжало то, что
+// осталось в общей памяти от предыдущей операции. Так механизм "знакомых
+// сетей" (wifi connect без пароля) не работал вообще никогда: файл получал
+// верную ДЛИНУ и чужое содержимое. Единственная копия числа — ниже static_assert,
+// чтобы повтор этой ошибки ловился компилятором, а не на железе.
+#define SHM_TOTAL_SIZE ((int)SHM_TOTAL_PAGES * 4096)
+
 constexpr uint32_t VFS_PAYLOAD_OFFSET = (uint32_t)SHM_DYNAMIC_FIRST_PAGE * 4096;
+static_assert((int)VFS_PAYLOAD_OFFSET < SHM_TOTAL_SIZE,
+              "VFS_PAYLOAD_OFFSET вышел за карту SHM: ёмкости, считаемые как "
+              "SHM_TOTAL_SIZE - VFS_PAYLOAD_OFFSET, станут отрицательными");
 constexpr uint32_t VFS_PAYLOAD_MAX    = (uint32_t)SHM_VFS_PAYLOAD_PAGES * 4096;
 
 // Первая страница растущей области — индексы нужны разрешающей функции

@@ -70,7 +70,20 @@ bool exfat_init(EXFAT_Instance* fs, block_read_fn read_func, block_write_fn writ
 // occupied-биты, ничего не резервирует.
 bool exfat_free_space(EXFAT_Instance* fs, uint64_t* out_total_bytes, uint64_t* out_free_bytes);
 
-bool exfat_format_dir_listing(EXFAT_Instance* fs, uint32_t dir_cluster, char* out_buffer, uint32_t max_len);
+// Опции листинга. nullptr — короткий формат, ровно как было до шага 2.
+// rights_cb зовётся на каждую запись: отдаёт три символа прав ("rw-") и
+// возвращает false, если запись показывать НЕЛЬЗЯ ВОВСЕ (шаг 5, секретные
+// поддеревья: имя папки — это тоже сведения). Сами права и секретность
+// знает только вызывающий (драйвер со страницей политики), а формат строки
+// держим в одном месте — здесь.
+struct ExfatListOpts {
+    bool  long_format;  // права, размер, дата изменения
+    bool  human_size;   // 12.4M вместо 12420000
+    void* ctx;
+    bool (*rights_cb)(void* ctx, const char* name, bool is_dir, char out[4]);
+};
+bool exfat_format_dir_listing(EXFAT_Instance* fs, uint32_t dir_cluster, char* out_buffer, uint32_t max_len,
+                              const ExfatListOpts* opts);
 
 // max_chunk — сколько байт максимум вернуть за один вызов. Раньше было
 // зашито 4096 (размер страницы SHM); с расширением области полезной
@@ -114,6 +127,27 @@ enum ExfatIoTag {
     EXFAT_IO_TAG_MAX
 };
 extern uint32_t g_exfat_io_tag;
+
+// issuse.txt №76 — проход возврата висящих кластеров ("fsck").
+// Сброс платы посреди записи оставляет кластеры занятыми без записи в
+// каталоге; exFAT журнала не имеет, и вернуть это место было нечем.
+// do_free=false — только посчитать. Возврат true = результат ПОЛНЫЙ, обходу
+// можно верить; при любой аномалии проход ничего не освобождает.
+struct ExfatFsckReport {
+    uint32_t scanned_clusters;
+    uint32_t orphan_clusters;
+    uint32_t freed_clusters;
+    uint32_t bytes_per_cluster;
+    bool     complete;
+};
+bool exfat_fsck(EXFAT_Instance* fs, bool do_free, ExfatFsckReport* rep);
+
+// issuse.txt №76 — принудительная фиксация на носитель: сначала хвостовой
+// сектор данных, потом отложенная длина файла в записи каталога. Нужна
+// процессам, которые пишут поток (лог) и хотят сами выбирать, сколько
+// готовы потерять при сбросе платы: без неё длина доходит до диска лишь на
+// границе резерва (4-64 МБ) или при любой операции с каталогом.
+bool exfat_sync(EXFAT_Instance* fs);
 // issuse.txt №61 — каталог вырос. Драйвер печатает это ПОСЛЕ завершения
 // операции и сам снимает признак: exfat.cpp в консоль не пишет, у него нет
 // console_ep. Рост редок, поэтому строка не под LOG_*.
@@ -125,6 +159,31 @@ extern bool     g_exfat_log_dir_grow_chain;    // true = каталог пере
 // кластеры НЕ освобождены — целостность ФС важнее. Драйвер обязан это
 // напечатать: молчаливая потеря данных недопустима.
 extern bool     g_exfat_log_write_lost;
+
+// --- Шаг 1 модели доступа: резерв свободного места под root ---
+// Доля тома, которую непривилегированным процессам занимать нельзя.
+// Смысл: пользователь не должен быть в состоянии забить том целиком так,
+// что root потом не сможет ни починить, ни даже записать журнал.
+constexpr uint32_t EXFAT_ROOT_RESERVE_PERCENT = 20;
+// Ставится драйвером ПЕРЕД каждой командой (см. калитку в blk_driver.cpp):
+// привилегированному резерв не мешает. По умолчанию true, то есть пока
+// политики нет — поведение ровно прежнее.
+void exfat_set_request_privileged(bool privileged);
+// Взводится аллокатором, когда отказ случился ИМЕННО из-за резерва, а не
+// из-за настоящего "диск полон". Драйвер печатает это словами: иначе
+// пользователь видел бы "не удалось записать" при 20% свободного места и
+// искал бы дефект ФС.
+extern bool g_exfat_log_reserve_hit;
+
+// --- Шаг 4 модели доступа: предел на процесс ---
+// Драйвер ставит ПЕРЕД каждой командой указатель на слот остатка того, кто
+// её прислал (страница учёта, h/fs_policy.h). nullptr — предела нет.
+// Списывается в САМОЙ точке выделения кластеров: обходных путей к ним
+// несколько (дописывание, поток, рост каталога), и списание "по команде"
+// пропустило бы часть.
+void exfat_set_request_quota(volatile uint64_t* remaining_slot);
+// Взводится, когда отказ случился ИМЕННО из-за предела процесса.
+extern bool g_exfat_log_quota_hit;
 extern uint32_t g_exfat_copy_extent_calls;
 extern uint32_t g_exfat_append_slow_calls;
 extern uint32_t g_exfat_append_calls;

@@ -850,8 +850,14 @@ static void net_check_wifi_link(seL4_CPtr console_ep) {
     }
 
     if (link_up && !s.link_up) {
+        seL4_Word up_why = *(volatile uint32_t*)(g_shm_vaddr + WIFI_SHM_LINK_STATE_REASON_OFFSET);
         sys_puts(console_ep, "[NET] Wi-Fi link up (associated), reason=");
-        put_dec(console_ep, *(volatile uint32_t*)(g_shm_vaddr + WIFI_SHM_LINK_STATE_REASON_OFFSET));
+        put_dec(console_ep, up_why);
+        // Так же словом, как у link down ниже: разница между "человек
+        // набрал connect" и "драйвер вернул связь сам" — это ровно то, что
+        // хочется видеть в логе наутро, не сверяясь с platform.h.
+        if (up_why == WIFI_LINK_REASON_RECONNECT_OK) sys_puts(console_ep, " (связь вернул сам драйвер, без участия человека)");
+        else if (up_why == WIFI_LINK_REASON_CONNECT_OK) sys_puts(console_ep, " (ручной wifi connect)");
         sys_puts(console_ep, ".\n");
         for (int i = 0; i < 6; i++) s.mac[i] = (uint8_t)g_shm_vaddr[WIFI_SHM_MAC_OFFSET + i];
         s.have_router_mac = false;
@@ -877,6 +883,7 @@ static void net_check_wifi_link(seL4_CPtr console_ep) {
         else if (why == WIFI_LINK_REASON_DISASSOC)  sys_puts(console_ep, " (разассоциация)");
         else if (why == WIFI_LINK_REASON_LINK_DOWN) sys_puts(console_ep, " (линк опущен прошивкой)");
         else if (why == WIFI_LINK_REASON_SYS_STOP_WIFI) sys_puts(console_ep, " (ручной wifi stop)");
+        else if (why == WIFI_LINK_REASON_USER_DISCONNECT) sys_puts(console_ep, " (ручной wifi disconnect — авто-переподключение выключено)");
         else if (why == WIFI_LINK_REASON_CONNECT_FAIL)  sys_puts(console_ep, " (connect не удался)");
         else if (why == WIFI_LINK_REASON_STARTUP_RESET) sys_puts(console_ep, " (сброс при старте драйвера)");
         sys_puts(console_ep, ".\n");

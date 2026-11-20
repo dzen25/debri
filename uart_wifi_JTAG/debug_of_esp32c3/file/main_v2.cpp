@@ -59,7 +59,7 @@ void handlePowerRestart() {
 void setup()
 {
     pinMode(POWER_CTRL_PIN, OUTPUT);
-    digitalWrite(POWER_CTRL_PIN, HIGH);  // питание остаётся включённым при старте/перезагрузке ESP32
+    digitalWrite(POWER_CTRL_PIN, LOW);  // питание остаётся выключённым при старте/перезагрузке ESP32
 
     Serial.begin(115200);
     delay(1500);                        // время открыть Serial Monitor до первых логов

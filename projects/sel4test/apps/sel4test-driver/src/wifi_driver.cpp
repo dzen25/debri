@@ -26,6 +26,7 @@
 #include "h/common.h"
 #include "h/driver_state.h"
 #include "h/platform.h"
+#include "h/pbkdf2.h" // SHA1/HMAC/PBKDF2 — одна копия на дерево, см. шаг 3 модели доступа
 
 static inline seL4_IPCBuffer* get_local_ipc() {
     seL4_Word tls_addr;
@@ -112,7 +113,12 @@ static void sys_puthexbuf(seL4_CPtr console_ep, const char* label, const uint8_t
 
 // Десятичная печать (channel/RSSI читаются человеком куда легче в десятичном
 // виде, чем в hex) — знаковая, нужна для RSSI (отрицательные дБм).
-static void sys_putdec32(seL4_CPtr console_ep, const char *label, int32_t val) {
+// newline по умолчанию НЕ печатается: часть вызовов намеренно продолжает
+// строку (" канал=", " RSSI=" в выводе скана, "N/M" у загрузки CLM). Но те,
+// что печатают законченную строку, обязаны его передавать — иначе в логе
+// получается слипшееся "мс = 119[WIFI][BP] step: ...", что и наблюдалось на
+// железе все эти месяцы.
+static void sys_putdec32(seL4_CPtr console_ep, const char *label, int32_t val, bool newline = false) {
     sys_puts(console_ep, label);
     char buf[12];
     int pos = 11;
@@ -123,6 +129,7 @@ static void sys_putdec32(seL4_CPtr console_ep, const char *label, int32_t val) {
     while (uval > 0) { buf[--pos] = (char)('0' + (uval % 10)); uval /= 10; }
     if (neg) buf[--pos] = '-';
     sys_puts(console_ep, &buf[pos]);
+    if (newline) sys_puts(console_ep, "\n");
 }
 
 // Управление подробностью лога — по умолчанию ВЫКЛЮЧЕНО (тихо), включается
@@ -142,8 +149,8 @@ static void wifi_vputhex32(seL4_CPtr console_ep, const char* label, uint32_t val
     if (g_wifi_verbose) sys_puthex32(console_ep, label, val);
 }
 
-static void wifi_vputdec32(seL4_CPtr console_ep, const char* label, int32_t val) {
-    if (g_wifi_verbose) sys_putdec32(console_ep, label, val);
+static void wifi_vputdec32(seL4_CPtr console_ep, const char* label, int32_t val, bool newline = false) {
+    if (g_wifi_verbose) sys_putdec32(console_ep, label, val, newline);
 }
 
 static void wifi_vputhexbuf(seL4_CPtr console_ep, const char* label, const uint8_t* buf, uint32_t len) {
@@ -1341,7 +1348,7 @@ static bool wifi_backplane_bringup(seL4_CPtr console_ep) {
     int fw_len = wifi_read_file(PATH_WIFI_FW, g_wifi_fw_buf, WIFI_FW_BUF_CAP);
     if (fw_len <= 0) { sys_puts(console_ep, "[WIFI][BP] FAIL: не удалось прочитать wifi_fw.bin\n"); return false; }
     wifi_vputhex32(console_ep, "[WIFI][BP] firmware length = ", (uint32_t)fw_len);
-    wifi_vputdec32(console_ep, "[WIFI][BP] timing: чтение прошивки с SD, мс = ", (int32_t)wifi_elapsed_ms(t_fw_read_start));
+    wifi_vputdec32(console_ep, "[WIFI][BP] timing: чтение прошивки с SD, мс = ", (int32_t)wifi_elapsed_ms(t_fw_read_start), true);
     // PIO-цикл backplane_write_chunk() пишет данные 32-битными словами — длина
     // файла произвольная (не обязана быть кратна 4), поэтому "хвост" в 1-3
     // байта дополняем нулями до целого слова (лишние нулевые байты в TCM RAM
@@ -1361,7 +1368,7 @@ static bool wifi_backplane_bringup(seL4_CPtr console_ep) {
     uint32_t nvram_len = wifi_process_nvram(g_wifi_nvram_raw, (uint32_t)nvram_raw_len, g_wifi_nvram_out, WIFI_NVRAM_OUT_CAP);
     if (nvram_len == 0) { sys_puts(console_ep, "[WIFI][BP] FAIL: обработка NVRAM не удалась (буфер мал?)\n"); return false; }
     wifi_vputhex32(console_ep, "[WIFI][BP] nvram processed length = ", nvram_len);
-    wifi_vputdec32(console_ep, "[WIFI][BP] timing: чтение+обработка NVRAM, мс = ", (int32_t)wifi_elapsed_ms(t_nvram_read_start));
+    wifi_vputdec32(console_ep, "[WIFI][BP] timing: чтение+обработка NVRAM, мс = ", (int32_t)wifi_elapsed_ms(t_nvram_read_start), true);
 
     // ВАЖНО: во время заливки прошивки эталонный brcmf_sdio_firmware_callback()
     // явно выставляет bus->alp_only=true перед download_firmware() — то есть
@@ -1375,7 +1382,7 @@ static bool wifi_backplane_bringup(seL4_CPtr console_ep) {
         sys_puts(console_ep, "[WIFI][BP] FAIL: заливка прошивки\n");
         return false;
     }
-    wifi_vputdec32(console_ep, "[WIFI][BP] timing: заливка прошивки по SDIO, мс = ", (int32_t)wifi_elapsed_ms(t_fw_write_start));
+    wifi_vputdec32(console_ep, "[WIFI][BP] timing: заливка прошивки по SDIO, мс = ", (int32_t)wifi_elapsed_ms(t_fw_write_start), true);
 
     wifi_vputs(console_ep, "[WIFI][BP] step: заливка NVRAM в верх RAM...\n");
     uint32_t nvram_addr = BRCM_4345_RAMBASE + g_wifi_ramsize - nvram_len;
@@ -1384,7 +1391,7 @@ static bool wifi_backplane_bringup(seL4_CPtr console_ep) {
         sys_puts(console_ep, "[WIFI][BP] FAIL: заливка NVRAM\n");
         return false;
     }
-    wifi_vputdec32(console_ep, "[WIFI][BP] timing: заливка NVRAM по SDIO, мс = ", (int32_t)wifi_elapsed_ms(t_nvram_write_start));
+    wifi_vputdec32(console_ep, "[WIFI][BP] timing: заливка NVRAM по SDIO, мс = ", (int32_t)wifi_elapsed_ms(t_nvram_write_start), true);
 
     uint32_t rstvec = ((uint32_t)g_wifi_fw_buf[0]) | ((uint32_t)g_wifi_fw_buf[1] << 8) |
                       ((uint32_t)g_wifi_fw_buf[2] << 16) | ((uint32_t)g_wifi_fw_buf[3] << 24);
@@ -2537,118 +2544,6 @@ static void wifi_sdpcm_bringup(seL4_CPtr console_ep) {
 // --- SHA1 (FIPS 180-1) — простой "всё за один вызов" вариант (без
 // потокового API): наши сообщения всегда маленькие (HMAC/PBKDF2 внутри
 // используют блоки по ~20-100 байт), стриминг не нужен. ---
-static void sha1_transform(uint32_t state[5], const uint8_t block[64]) {
-    uint32_t w[80];
-    for (int i = 0; i < 16; i++) {
-        w[i] = ((uint32_t)block[i * 4] << 24) | ((uint32_t)block[i * 4 + 1] << 16) |
-               ((uint32_t)block[i * 4 + 2] << 8) | ((uint32_t)block[i * 4 + 3]);
-    }
-    for (int i = 16; i < 80; i++) {
-        uint32_t v = w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16];
-        w[i] = (v << 1) | (v >> 31);
-    }
-    uint32_t a = state[0], b = state[1], c = state[2], d = state[3], e = state[4];
-    for (int i = 0; i < 80; i++) {
-        uint32_t f, k;
-        if (i < 20)      { f = (b & c) | ((~b) & d);      k = 0x5A827999u; }
-        else if (i < 40) { f = b ^ c ^ d;                 k = 0x6ED9EBA1u; }
-        else if (i < 60) { f = (b & c) | (b & d) | (c & d); k = 0x8F1BBCDCu; }
-        else             { f = b ^ c ^ d;                 k = 0xCA62C1D6u; }
-        uint32_t temp = ((a << 5) | (a >> 27)) + f + e + k + w[i];
-        e = d; d = c; c = (b << 30) | (b >> 2); b = a; a = temp;
-    }
-    state[0] += a; state[1] += b; state[2] += c; state[3] += d; state[4] += e;
-}
-
-// len ограничена практическим использованием ниже (HMAC-ключи/сообщения,
-// максимум ~128 байт) — буфер хвоста/паддинга размером 128 байт с запасом.
-static void sha1(const uint8_t *data, uint32_t len, uint8_t out[20]) {
-    uint32_t state[5] = {0x67452301u, 0xEFCDAB89u, 0x98BADCFEu, 0x10325476u, 0xC3D2E1F0u};
-    uint64_t bitlen = (uint64_t)len * 8u;
-    uint32_t full_blocks = len / 64u;
-    for (uint32_t b = 0; b < full_blocks; b++) sha1_transform(state, data + b * 64u);
-
-    uint8_t buf[128];
-    uint32_t rem = len - full_blocks * 64u;
-    for (uint32_t i = 0; i < rem; i++) buf[i] = data[full_blocks * 64u + i];
-    buf[rem] = 0x80u;
-    uint32_t padlen = rem + 1u;
-    uint32_t total_blocks = (padlen + 8u <= 64u) ? 1u : 2u;
-    uint32_t total_len = total_blocks * 64u;
-    for (uint32_t i = padlen; i < total_len - 8u; i++) buf[i] = 0;
-    for (int i = 0; i < 8; i++) buf[total_len - 1 - i] = (uint8_t)(bitlen >> (i * 8));
-    for (uint32_t b = 0; b < total_blocks; b++) sha1_transform(state, buf + b * 64u);
-
-    for (int i = 0; i < 5; i++) {
-        out[i * 4]     = (uint8_t)(state[i] >> 24);
-        out[i * 4 + 1] = (uint8_t)(state[i] >> 16);
-        out[i * 4 + 2] = (uint8_t)(state[i] >> 8);
-        out[i * 4 + 3] = (uint8_t)(state[i]);
-    }
-}
-
-// --- HMAC-SHA1 (RFC 2104). key_len до 64 байт покрывает пароль (максимум
-// 63 по спецификации WPA2) без необходимости хешировать сам ключ. ---
-static void hmac_sha1(const uint8_t *key, uint32_t key_len,
-                       const uint8_t *msg, uint32_t msg_len, uint8_t out[20]) {
-    uint8_t k[64];
-    if (key_len > 64u) {
-        uint8_t kh[20];
-        sha1(key, key_len, kh);
-        for (uint32_t i = 0; i < 20u; i++) k[i] = kh[i];
-        for (uint32_t i = 20u; i < 64u; i++) k[i] = 0;
-    } else {
-        uint32_t i = 0;
-        for (; i < key_len; i++) k[i] = key[i];
-        for (; i < 64u; i++) k[i] = 0;
-    }
-    uint8_t ipad[64], opad[64];
-    for (int i = 0; i < 64; i++) { ipad[i] = (uint8_t)(k[i] ^ 0x36u); opad[i] = (uint8_t)(k[i] ^ 0x5Cu); }
-
-    // msg_len здесь никогда не превышает ~36 байт (SSID(32)+4-байтный
-    // счётчик PBKDF2, либо 20-байтный промежуточный хеш) — 128 байт с запасом.
-    uint8_t inner_buf[64 + 128];
-    for (int i = 0; i < 64; i++) inner_buf[i] = ipad[i];
-    for (uint32_t i = 0; i < msg_len; i++) inner_buf[64 + i] = msg[i];
-    uint8_t inner_hash[20];
-    sha1(inner_buf, 64u + msg_len, inner_hash);
-
-    uint8_t outer_buf[64 + 20];
-    for (int i = 0; i < 64; i++) outer_buf[i] = opad[i];
-    for (int i = 0; i < 20; i++) outer_buf[64 + i] = inner_hash[i];
-    sha1(outer_buf, 64u + 20u, out);
-}
-
-// --- PBKDF2-HMAC-SHA1 (RFC 2898) — используется WPA2-PSK для превращения
-// passphrase+SSID в 256-битный PMK, 4096 итераций (802.11i). ---
-static void pbkdf2_hmac_sha1(const uint8_t *password, uint32_t password_len,
-                              const uint8_t *salt, uint32_t salt_len,
-                              uint32_t iterations, uint8_t *out, uint32_t dklen) {
-    constexpr uint32_t HLEN = 20;
-    uint32_t blocks = (dklen + HLEN - 1u) / HLEN;
-    uint8_t salt_buf[36]; // SSID (<=32) + 4-байтный BE-счётчик блока
-    for (uint32_t block_idx = 1; block_idx <= blocks; block_idx++) {
-        for (uint32_t i = 0; i < salt_len; i++) salt_buf[i] = salt[i];
-        salt_buf[salt_len + 0] = (uint8_t)(block_idx >> 24);
-        salt_buf[salt_len + 1] = (uint8_t)(block_idx >> 16);
-        salt_buf[salt_len + 2] = (uint8_t)(block_idx >> 8);
-        salt_buf[salt_len + 3] = (uint8_t)(block_idx);
-
-        uint8_t u[20];
-        hmac_sha1(password, password_len, salt_buf, salt_len + 4u, u); // U1
-        uint8_t t[20];
-        for (int i = 0; i < 20; i++) t[i] = u[i];
-        for (uint32_t iter = 1; iter < iterations; iter++) {
-            uint8_t u_next[20];
-            hmac_sha1(password, password_len, u, 20u, u_next);
-            for (int i = 0; i < 20; i++) { u[i] = u_next[i]; t[i] = (uint8_t)(t[i] ^ u_next[i]); }
-        }
-        uint32_t offset = (block_idx - 1u) * HLEN;
-        uint32_t copy_len = (offset + HLEN <= dklen) ? HLEN : (dklen - offset);
-        for (uint32_t i = 0; i < copy_len; i++) out[offset + i] = t[i];
-    }
-}
-
 static void sys_puthexbyte(seL4_CPtr console_ep, uint8_t v) {
     char hex[3];
     hex[0] = "0123456789abcdef"[(v >> 4) & 0xF];
@@ -3496,7 +3391,12 @@ static bool wifi_join(seL4_CPtr console_ep, const char *ssid, uint32_t ssid_len)
 
 enum WifiJoinResult { WIFI_JOIN_SUCCESS, WIFI_JOIN_FAILED, WIFI_JOIN_TIMEOUT };
 
-static WifiJoinResult wifi_wait_for_join_result(seL4_CPtr console_ep, uint32_t timeout_us, uint32_t *out_reason) {
+// expect_psk_sup: у WPA2-сети успех — ОБА события (ассоциация + 4-way
+// handshake прошивкой). У ОТКРЫТОЙ сети второго события не бывает вовсе:
+// шифрования нет, суплликанту прошивки нечего завершать, и ожидание
+// PSK_SUP там всегда истекло бы по таймауту при фактически поднятом линке.
+static WifiJoinResult wifi_wait_for_join_result(seL4_CPtr console_ep, uint32_t timeout_us, uint32_t *out_reason,
+                                                bool expect_psk_sup = true) {
     uint64_t freq = wifi_read_cntfrq();
     uint64_t start = wifi_read_cntvct();
     uint64_t timeout_ticks = (freq * (uint64_t)timeout_us) / 1000000ull;
@@ -3565,7 +3465,7 @@ static WifiJoinResult wifi_wait_for_join_result(seL4_CPtr console_ep, uint32_t t
                                         return WIFI_JOIN_FAILED;
                                     }
 
-                                    if (seen_set_ssid_ok && seen_psk_sup_ok) return WIFI_JOIN_SUCCESS;
+                                    if (seen_set_ssid_ok && (seen_psk_sup_ok || !expect_psk_sup)) return WIFI_JOIN_SUCCESS;
                                 }
                             }
                         }
@@ -3698,38 +3598,94 @@ static bool wifi_dongle_bringup(seL4_CPtr console_ep) {
 // от шелла (см. WIFI_CMD_CONNECT ниже). Крипто (PBKDF2) — на хосте (см.
 // заголовок секции выше про то, почему прошивка не делает это сама),
 // 802.11 MLME/4-way handshake — прошивкой.
-static WifiConnectResult wifi_connect(seL4_CPtr console_ep, const char *ssid, uint32_t ssid_len,
-                                       const char *pass, uint32_t pass_len, uint32_t *out_reason) {
-    if (!wifi_dongle_bringup(console_ep)) return WIFI_CONNECT_ERR_IOVAR;
+// =====================================================================
+// АВТО-ПЕРЕПОДКЛЮЧЕНИЕ — вторая половина issuse.txt №4.
+// Обнаружение разрыва само по себе ничего не восстанавливает: до этой
+// правки найденный разрыв только гасил линк и ждал, что человек у консоли
+// наберёт `wifi connect` заново. Для устройства, которое обязано работать
+// без человека, это и был главный недостающий шаг.
+//
+// ЧТО ИМЕННО ХРАНИМ И ПОЧЕМУ НЕ ПАРОЛЬ: прошивке для повторного входа
+// нужен не пароль, а PMK — PBKDF2(пароль, SSID, 4096), её собственный вход
+// SET_WSEC_PMK. Пароль в SHM шелл стирает сразу после возврата из
+// WIFI_CMD_CONNECT (Фаза 5.3), и это правильно; значит драйвер обязан
+// помнить ИМЕННО PMK, у себя в памяти. Побочно это строго лучше хранения
+// пароля: PMK привязан к ОДНОМУ SSID и не раскрывает пароль, который
+// человек мог переиспользовать где-то ещё.
+//
+// КРЕДЫ ЗАПОМИНАЮТСЯ ТОЛЬКО ПОСЛЕ УСПЕХА, и это не мелочь: если человек
+// ошибся паролем, автомат не должен бесконечно долбить точку доступа
+// заведомо неверным PMK. Повторять стоит ровно разрыв УЖЕ УСТАНОВЛЕННОЙ
+// связи — он доказывает, что креды верны, а пропала именно связь.
+// =====================================================================
+static char     g_wifi_known_ssid[33] = {0};
+static uint32_t g_wifi_known_ssid_len = 0;
+static uint8_t  g_wifi_known_pmk[32] = {0};
+static bool     g_wifi_known_open = false;   // сеть без шифрования — PMK не нужен
+static bool     g_wifi_have_creds = false;
+// Гасится `wifi disconnect` (человек ушёл сам — возвращать его обратно
+// нельзя) и поднимается заново любым успешным WIFI_CMD_CONNECT.
+static bool     g_wifi_autoreconnect = true;
+static uint32_t g_wifi_rc_attempt = 0;       // попыток в ТЕКУЩЕЙ серии
+static uint32_t g_wifi_rc_restored = 0;      // сколько раз связь вернули САМИ (видно в `wifi status`)
+static bool     g_wifi_rc_due_valid = false;
+static uint64_t g_wifi_rc_due_tick = 0;      // когда можно пробовать снова (cntvct)
 
-    wifi_vputs(console_ep, "[WIFI][JOIN] step: PBKDF2(passphrase, SSID, 4096 итераций) -> PMK...\n");
-    uint8_t pmk[32];
-    pbkdf2_hmac_sha1((const uint8_t*)pass, pass_len, (const uint8_t*)ssid, ssid_len, 4096, pmk, 32);
+// Пауза перед попыткой N, секунды. Первая не нулевая осознанно: после
+// deauth точка доступа обычно ещё перезагружается или унесена, мгновенный
+// повторный join почти всегда получает отказ и только засоряет лог.
+// Дальше рост до минуты — и так навсегда, бесконечно: у автономного
+// устройства нет никого, кто сдаст смену и нажмёт руками.
+static uint32_t wifi_reconnect_delay_s(uint32_t attempt) {
+    static const uint32_t table[] = {2, 5, 15, 30, 60};
+    const uint32_t n = (uint32_t)(sizeof(table) / sizeof(table[0]));
+    return (attempt < n) ? table[attempt] : table[n - 1];
+}
+
+// Общая часть ручного connect и авто-переподключения: всё, что нужно
+// прошивке, когда PMK уже известен. Вынесено намеренно — автомат обязан
+// проходить РОВНО тот же путь, что проверенный на железе ручной connect,
+// иначе в коде появятся два разных join'а и второй никто не будет
+// проверять.
+static WifiConnectResult wifi_join_with_pmk(seL4_CPtr console_ep, const char *ssid, uint32_t ssid_len,
+                                            const uint8_t *pmk /* nullptr = открытая сеть */,
+                                            uint32_t timeout_us, uint32_t *out_reason) {
+    if (!wifi_dongle_bringup(console_ep)) return WIFI_CONNECT_ERR_IOVAR;
 
     wifi_vputs(console_ep, "[WIFI][JOIN] step: iovar \"auth\" = 0 (open system)...\n");
     if (!wifi_iovar_set_int(console_ep, "auth", 0)) return WIFI_CONNECT_ERR_IOVAR;
 
-    wifi_vputs(console_ep, "[WIFI][JOIN] step: iovar \"wpa_auth\" = WPA2_AUTH_PSK...\n");
-    if (!wifi_iovar_set_int(console_ep, "wpa_auth", WPA2_AUTH_PSK)) return WIFI_CONNECT_ERR_IOVAR;
+    if (pmk == nullptr) {
+        // Открытая сеть. Это НЕ "пропустить шаги шифрования", а выставить
+        // явные нули: прошивка помнит предыдущую настройку, и остатки
+        // wsec/wpa_auth от прошлой WPA2-сети сорвали бы вход в открытую.
+        wifi_vputs(console_ep, "[WIFI][JOIN] step: открытая сеть — wpa_auth=0, wsec=0, sup_wpa=0...\n");
+        if (!wifi_iovar_set_int(console_ep, "wpa_auth", WPA_AUTH_DISABLED)) return WIFI_CONNECT_ERR_IOVAR;
+        if (!wifi_iovar_set_int(console_ep, "wsec", WSEC_NONE)) return WIFI_CONNECT_ERR_IOVAR;
+        wifi_iovar_set_int(console_ep, "sup_wpa", 0); // best-effort: без шифрования суплликанту прошивки нечего делать
+    } else {
+        wifi_vputs(console_ep, "[WIFI][JOIN] step: iovar \"wpa_auth\" = WPA2_AUTH_PSK...\n");
+        if (!wifi_iovar_set_int(console_ep, "wpa_auth", WPA2_AUTH_PSK)) return WIFI_CONNECT_ERR_IOVAR;
 
-    wifi_vputs(console_ep, "[WIFI][JOIN] step: iovar \"wsec\" = AES...\n");
-    if (!wifi_iovar_set_int(console_ep, "wsec", WSEC_AES_ENABLED)) return WIFI_CONNECT_ERR_IOVAR;
+        wifi_vputs(console_ep, "[WIFI][JOIN] step: iovar \"wsec\" = AES...\n");
+        if (!wifi_iovar_set_int(console_ep, "wsec", WSEC_AES_ENABLED)) return WIFI_CONNECT_ERR_IOVAR;
 
-    wifi_vputs(console_ep, "[WIFI][JOIN] step: iovar \"sup_wpa\" = 1 (внутренний supplicant прошивки)...\n");
-    if (!wifi_iovar_set_int(console_ep, "sup_wpa", 1)) return WIFI_CONNECT_ERR_IOVAR;
+        wifi_vputs(console_ep, "[WIFI][JOIN] step: iovar \"sup_wpa\" = 1 (внутренний supplicant прошивки)...\n");
+        if (!wifi_iovar_set_int(console_ep, "sup_wpa", 1)) return WIFI_CONNECT_ERR_IOVAR;
 
-    wifi_vputs(console_ep, "[WIFI][JOIN] step: SET_WSEC_PMK...\n");
-    if (!wifi_set_wsec_pmk(console_ep, pmk)) return WIFI_CONNECT_ERR_PMK;
+        wifi_vputs(console_ep, "[WIFI][JOIN] step: SET_WSEC_PMK...\n");
+        if (!wifi_set_wsec_pmk(console_ep, pmk)) return WIFI_CONNECT_ERR_PMK;
+    }
 
     wifi_vputs(console_ep, "[WIFI][JOIN] step: iovar \"join\"...\n");
     if (!wifi_join(console_ep, ssid, ssid_len)) return WIFI_CONNECT_ERR_JOIN;
 
-    wifi_vputs(console_ep, "[WIFI][JOIN] step: ожидание событий (SET_SSID + PSK_SUP)...\n");
+    wifi_vputs(console_ep, "[WIFI][JOIN] step: ожидание событий join...\n");
     uint32_t reason = 0;
-    WifiJoinResult r = wifi_wait_for_join_result(console_ep, 15000000, &reason); // 15с
+    WifiJoinResult r = wifi_wait_for_join_result(console_ep, timeout_us, &reason, /*expect_psk_sup=*/pmk != nullptr);
     if (out_reason) *out_reason = reason;
     if (r == WIFI_JOIN_SUCCESS) {
-        sys_puts(console_ep, "[WIFI][JOIN] УСПЕХ — подключено, handshake завершён.\n");
+        sys_puts(console_ep, "[WIFI][JOIN] УСПЕХ — подключено.\n");
         return WIFI_CONNECT_OK;
     }
     if (r == WIFI_JOIN_TIMEOUT) {
@@ -3740,37 +3696,165 @@ static WifiConnectResult wifi_connect(seL4_CPtr console_ep, const char *ssid, ui
     return WIFI_CONNECT_ERR_EVENT_FAILED;
 }
 
-// Команда IPC от шелла (см. shell.cpp `wifiprobe`): отдать последние
-// сохранённые значения CMD5/CMD52.
-constexpr seL4_Word WIFI_CMD_PROBE_STATUS = 1;
-// Команда IPC от шелла (см. shell.cpp `wifi connect <ssid> <pass>`,
-// Милстоун 4.4) — SSID/пароль передаются через разделяемую SHM (та же
-// физическая память, что и SYS_READ_FILE в Милстоуне 4.2), т.к. не влезают
-// в message registers. Офсеты (WIFI_SHM_SSID_*/PASS_*) теперь в h/platform.h,
-// на 5-й выделенной странице — раньше жили локально здесь на 8192-8296,
-// что оказалось ВНУТРИ зарезервированного staging-буфера blk_driver'а
-// (SYS_WRITE_FILE зануляет 8192-12287 при каждой записи файла) — живой баг,
-// см. situation.txt.
-constexpr seL4_Word WIFI_CMD_CONNECT = 2;
-// Команда IPC от шелла ("wifi scan") — переиспользует диагностический
-// слепой escan, уже built и проверенный внутри wifi_connect() (Милстоун 4.4):
-// не декодирует список SSID/BSS из BRCMF_E_ESCAN_RESULT (это отдельная,
-// более крупная задача — парсинг wl_escan_result_t/bss_info), только
-// сообщает, сколько событий вообще пришло за окно ожидания — этого хватает,
-// чтобы отличить "радио работает" от "радио молчит".
-constexpr seL4_Word WIFI_CMD_SCAN = 3;
-// Фаза 6.1 (продолжение, см. ROADMAP.md): "вызови у себя
-// seL4_BenchmarkResetLog() и ответь" — root не может включить учёт
-// benchmark utilisation на чужом ядре сам (per-core состояние в ядре),
-// просит wifi_driver сделать это самому, на своём текущем ядре.
-constexpr seL4_Word WIFI_CMD_BENCHMARK_RESET = 4;
-// Пара к WIFI_CMD_BENCHMARK_RESET выше — см. h/common.h/SYS_BENCHMARK_FINALIZE_LOCAL.
-constexpr seL4_Word WIFI_CMD_BENCHMARK_FINALIZE = 5;
-// "-l" для "wifi start"/"wifi restart" (см. shell.cpp) — фоновый bring-up
-// (Милстоуны 4.1-4.3) запускается прямо в main(), ДО того как шелл вообще
-// может послать какую-либо WIFI_CMD_* команду, поэтому бит подробности для
-// НЕГО передаётся через SHM (WIFI_SHM_VERBOSE_OFFSET, h/platform.h), а не
-// через IPC-команду.
+// pass_is_pmk: в pass лежат не символы пароля, а 32 СЫРЫХ БАЙТА готового PMK
+// (пришли из файла знакомых сетей — см. формат у PATH_WIFI_PQW в platform.h).
+// out_pmk/out_pmk_valid: вычисленный PMK отдаётся наверх, чтобы шелл мог
+// сохранить в файл ИМЕННО ЕГО, а не пароль.
+static WifiConnectResult wifi_connect(seL4_CPtr console_ep, const char *ssid, uint32_t ssid_len,
+                                       const char *pass, uint32_t pass_len, bool pass_is_pmk,
+                                       uint32_t *out_reason,
+                                       uint8_t *out_pmk, bool *out_pmk_valid) {
+    uint8_t pmk[32];
+    const bool open_net = (pass_len == 0);
+    if (out_pmk_valid) *out_pmk_valid = false;
+    if (open_net) {
+        sys_puts(console_ep, "[WIFI][JOIN] пароль не задан — вход в ОТКРЫТУЮ сеть, трафик не шифруется.\n");
+    } else if (pass_is_pmk) {
+        if (pass_len != (uint32_t)WIFI_PMK_BYTES) {
+            // Молчать тут нельзя: с неверной длиной прошивка получила бы
+            // мусорный ключ и ответила бы "неверный пароль", то есть
+            // диагноз увёл бы в сторону от настоящей причины.
+            sys_puts(console_ep, "[WIFI][JOIN] FAIL: стоит признак PMK, а длина не 32 байта\n");
+            return WIFI_CONNECT_ERR_PMK;
+        }
+        for (int i = 0; i < WIFI_PMK_BYTES; i++) pmk[i] = (uint8_t)pass[i];
+        wifi_vputs(console_ep, "[WIFI][JOIN] step: PMK взят готовым из знакомых сетей (пароля на карте нет)...\n");
+    } else {
+        wifi_vputs(console_ep, "[WIFI][JOIN] step: PBKDF2(passphrase, SSID, 4096 итераций) -> PMK...\n");
+        pbkdf2_hmac_sha1((const uint8_t*)pass, pass_len, (const uint8_t*)ssid, ssid_len, 4096, pmk, 32);
+    }
+    // PMK отдаём наверх ВСЕГДА, когда он есть, — даже если join потом не
+    // удастся. Он зависит только от пароля и имени сети, а не от исхода
+    // попытки, поэтому "&&save" сохраняет сеть и после неудачного входа,
+    // ровно как сохранял пароль до этой правки (это было сознательное
+    // решение: не заставлять повторять "&&save" при каждой попытке).
+    if (!open_net && out_pmk != nullptr) {
+        for (int i = 0; i < WIFI_PMK_BYTES; i++) out_pmk[i] = pmk[i];
+        if (out_pmk_valid) *out_pmk_valid = true;
+    }
+
+    WifiConnectResult res = wifi_join_with_pmk(console_ep, ssid, ssid_len,
+                                               open_net ? nullptr : pmk, 15000000, out_reason); // 15с, как было
+    if (res == WIFI_CONNECT_OK) {
+        g_wifi_known_ssid_len = (ssid_len > 32) ? 32 : ssid_len;
+        for (uint32_t i = 0; i < g_wifi_known_ssid_len; i++) g_wifi_known_ssid[i] = ssid[i];
+        g_wifi_known_ssid[g_wifi_known_ssid_len] = '\0';
+        g_wifi_known_open = open_net;
+        for (int i = 0; i < 32; i++) g_wifi_known_pmk[i] = open_net ? 0 : pmk[i];
+        g_wifi_have_creds = true;
+        g_wifi_autoreconnect = true; // ручной connect всегда включает автомат заново
+        g_wifi_rc_attempt = 0;
+        g_wifi_rc_due_valid = false;
+    }
+    return res;
+}
+
+// Штатный уход из сети по своей воле (`wifi disconnect`). Payload —
+// struct brcmf_scb_val_le (val = код причины, ea = 0), ровно как
+// brcmf_link_down() в эталоне: пустой запрос прошивка этой команде не
+// обязана принимать, а молчаливый отказ выглядел бы как "ушли", оставив
+// нас в сети.
+static bool wifi_disassoc(seL4_CPtr console_ep) {
+    for (uint32_t i = 0; i < BRCMF_SCB_VAL_LE_LEN; i++) g_ioctl_iobuf[i] = 0;
+    g_ioctl_iobuf[0] = (uint8_t)(WLAN_REASON_DEAUTH_LEAVING & 0xFF);
+    uint32_t out_len = 0;
+    return wifi_ioctl(console_ep, BRCMF_C_DISASSOC, true, g_ioctl_iobuf, sizeof(g_ioctl_iobuf),
+                      BRCMF_SCB_VAL_LE_LEN, &out_len);
+}
+
+// Качество связи для `wifi status` — только то, что знает ОДНА прошивка.
+// Каждое поле независимо: частичный ответ полезнее отказа целиком, поэтому
+// у каждого свой признак достоверности, а не общий "не получилось".
+struct WifiLinkInfo {
+    int32_t  rssi;        // dBm, знаковый
+    uint8_t  bssid[6];
+    uint32_t channel;
+    bool rssi_ok;
+    bool bssid_ok;
+    bool chan_ok;
+};
+
+static void wifi_collect_link_info(seL4_CPtr console_ep, WifiLinkInfo *out) {
+    out->rssi = 0; out->channel = 0;
+    out->rssi_ok = false; out->bssid_ok = false; out->chan_ok = false;
+    for (int i = 0; i < 6; i++) out->bssid[i] = 0;
+
+    // RSSI: тот же brcmf_scb_val_le, что у DISASSOC, но здесь это буфер
+    // ОТВЕТА, и val приходит знаковым (эталон: brcmf_cfg80211_get_station()).
+    for (uint32_t i = 0; i < BRCMF_SCB_VAL_LE_LEN; i++) g_ioctl_iobuf[i] = 0;
+    uint32_t got = 0;
+    if (wifi_ioctl(console_ep, BRCMF_C_GET_RSSI, false, g_ioctl_iobuf, sizeof(g_ioctl_iobuf),
+                   BRCMF_SCB_VAL_LE_LEN, &got, /*dump_hex=*/false) && got >= 4) {
+        uint32_t raw = (uint32_t)g_ioctl_iobuf[0] | ((uint32_t)g_ioctl_iobuf[1] << 8)
+                     | ((uint32_t)g_ioctl_iobuf[2] << 16) | ((uint32_t)g_ioctl_iobuf[3] << 24);
+        out->rssi = (int32_t)raw;
+        out->rssi_ok = true;
+    }
+
+    // BSSID — 6 байт как есть.
+    for (uint32_t i = 0; i < 6; i++) g_ioctl_iobuf[i] = 0;
+    got = 0;
+    if (wifi_ioctl(console_ep, BRCMF_C_GET_BSSID, false, g_ioctl_iobuf, sizeof(g_ioctl_iobuf),
+                   6, &got, /*dump_hex=*/false) && got >= 6) {
+        for (uint32_t i = 0; i < 6; i++) out->bssid[i] = g_ioctl_iobuf[i];
+        out->bssid_ok = true;
+    }
+
+    // Канал — через iovar "chanspec", тем же путём, что эталон
+    // (brcmf_cfg80211_get_channel), а не через dcmd GET_CHANNEL: формат
+    // chanspec у нас уже разобран в обратную сторону
+    // (wifi_chanspec_for_channel), номер канала — младший байт. Для полос
+    // шире 20 МГц это номер ЦЕНТРАЛЬНОГО канала, и для диагностики связи
+    // этого достаточно.
+    uint8_t cs[4] = {0, 0, 0, 0};
+    if (wifi_iovar_get_data(console_ep, "chanspec", cs, sizeof(cs))) {
+        uint32_t chanspec = (uint32_t)cs[0] | ((uint32_t)cs[1] << 8);
+        out->channel = chanspec & 0xFFu;
+        out->chan_ok = (out->channel != 0);
+    }
+}
+
+// Одна попытка вернуть связь. Вызывается из heartbeat-тика главного цикла,
+// поэтому таймаут ожидания join здесь КОРОЧЕ ручного (10с против 15с): на
+// это время главный цикл не обслуживает ни команды шелла, ни TX-мейлбокс.
+// Платить полными 15с за попытку, которых будет много, незачем — а TX на
+// опущенном линке всё равно некуда отправлять.
+static void wifi_reconnect_attempt(seL4_CPtr console_ep) {
+    uint32_t attempt_no = g_wifi_rc_attempt + 1;
+    // Лог сознательно редкий: первые три попытки печатаем всегда (человек
+    // у консоли должен видеть, что автомат работает), дальше каждую
+    // десятую — иначе за ночь в логе будут тысячи строк об одном и том же.
+    bool loud = (attempt_no <= 3) || (attempt_no % 10 == 0);
+    if (loud) sys_putdec32(console_ep, "[WIFI] авто-переподключение: попытка ", (int32_t)attempt_no, true);
+
+    uint32_t reason = 0;
+    WifiConnectResult r = wifi_join_with_pmk(console_ep, g_wifi_known_ssid, g_wifi_known_ssid_len,
+                                             g_wifi_known_open ? nullptr : g_wifi_known_pmk,
+                                             10000000, &reason);
+    if (r == WIFI_CONNECT_OK) {
+        g_wifi_rc_attempt = 0;
+        g_wifi_rc_due_valid = false;
+        g_wifi_rc_restored++;
+        if (g_wifi_shm != nullptr) {
+            if (g_wifi_chip_mac_valid) {
+                for (int i = 0; i < 6; i++) g_wifi_shm[WIFI_SHM_MAC_OFFSET + i] = (char)g_wifi_chip_mac[i];
+            }
+            *(volatile uint32_t*)(g_wifi_shm + WIFI_SHM_LINK_STATE_REASON_OFFSET) = WIFI_LINK_REASON_RECONNECT_OK;
+            // Состояние пишется ПОСЛЕ причины и MAC: net_driver считает
+            // именно его признаком "остальному можно верить" (тот же
+            // порядок, что у TX/RX-мейлбокса, см. platform.h).
+            *(volatile uint32_t*)(g_wifi_shm + WIFI_SHM_LINK_STATE_OFFSET) = 1;
+        }
+        sys_puts(console_ep, "[WIFI] связь восстановлена сама, без участия человека.\n");
+        return;
+    }
+    g_wifi_rc_attempt = attempt_no;
+    if (loud) {
+        sys_putdec32(console_ep, "[WIFI] авто-переподключение не удалось, код ", (int32_t)r, true);
+        sys_putdec32(console_ep, "[WIFI]   следующая попытка через, с: ",
+                     (int32_t)wifi_reconnect_delay_s(g_wifi_rc_attempt), true);
+    }
+}
 
 int main(int argc, char *argv[]) {
     seL4_IPCBuffer *ipc = get_local_ipc();
@@ -3918,11 +4002,49 @@ int main(int argc, char *argv[]) {
                         // видно в обычном логе — иначе пользователь снова
                         // будет искать причину в таймаутах транспорта.
                         wifi_vputhex32(console_ep, "[WIFI] связь потеряна, event_type = ", ev_type);
+                        // Причину пишем ТОЛЬКО если этим событием линк и
+                        // опустился. Иначе своя же команда разрыва теряла
+                        // бы объяснение: `wifi disconnect` ставит
+                        // USER_DISCONNECT, а через сотню миллисекунд
+                        // прошивка присылает собственный deauth на тот же
+                        // разрыв — и в логе net_driver человек читал бы
+                        // "линк опущен прошивкой" про то, что сделал сам.
+                        // То же защищает причину SYS_STOP_WIFI от root.
                         if (*(volatile uint32_t*)(g_wifi_shm + WIFI_SHM_LINK_STATE_OFFSET) != 0) {
                             sys_puts(console_ep, "[WIFI] линк опущен: точка доступа отключила нас или пропала.\n");
+                            *(volatile uint32_t*)(g_wifi_shm + WIFI_SHM_LINK_STATE_REASON_OFFSET) = why;
+                            *(volatile uint32_t*)(g_wifi_shm + WIFI_SHM_LINK_STATE_OFFSET) = 0;
                         }
-                        *(volatile uint32_t*)(g_wifi_shm + WIFI_SHM_LINK_STATE_OFFSET) = 0;
-                        *(volatile uint32_t*)(g_wifi_shm + WIFI_SHM_LINK_STATE_REASON_OFFSET) = why;
+                    }
+                }
+                // issuse.txt №4, ВТОРАЯ ПОЛОВИНА: обнаружить разрыв мало,
+                // связь надо вернуть. Планировщик попыток стоит здесь, в
+                // тике, а не внутри разбора события: события может не быть
+                // вовсе — точка доступа способна просто исчезнуть (унесли,
+                // выключили, пропало питание), и тогда единственный
+                // признак — что линк уже опущен.
+                // Порядок внутри тика важен: сначала события (выше), потом
+                // переподключение, и только потом приём данных — чтобы
+                // попытка опиралась на состояние линка ЭТОГО тика, а не
+                // предыдущего.
+                if (g_wifi_sdpcm_ok && g_wifi_shm != nullptr && g_wifi_autoreconnect && g_wifi_have_creds) {
+                    bool link_now = (*(volatile uint32_t*)(g_wifi_shm + WIFI_SHM_LINK_STATE_OFFSET)) != 0;
+                    if (link_now) {
+                        // Связь есть — серия попыток закрыта. Сбрасываем
+                        // счётчик здесь, а не только после успешной
+                        // попытки: линк мог поднять и человек руками, и
+                        // роуминг самой прошивки.
+                        g_wifi_rc_attempt = 0;
+                        g_wifi_rc_due_valid = false;
+                    } else {
+                        uint64_t now = wifi_read_cntvct();
+                        if (!g_wifi_rc_due_valid) {
+                            g_wifi_rc_due_tick = now + wifi_read_cntfrq() * (uint64_t)wifi_reconnect_delay_s(g_wifi_rc_attempt);
+                            g_wifi_rc_due_valid = true;
+                        } else if ((int64_t)(now - g_wifi_rc_due_tick) >= 0) {
+                            g_wifi_rc_due_valid = false; // следующий срок назначит этот же код на следующем тике
+                            wifi_reconnect_attempt(console_ep);
+                        }
                     }
                 }
                 if (g_wifi_sdpcm_ok && g_wifi_shm != nullptr) {
@@ -3972,6 +4094,12 @@ int main(int argc, char *argv[]) {
             // ошибки join, поэтому шелл будет заблокирован на время звонка.
             uint32_t result = (uint32_t)WIFI_CONNECT_ERR_JOIN;
             uint32_t reason = 0;
+            // PMK уезжает шеллу, чтобы в файл знакомых сетей попал ОН, а не
+            // пароль. Шеллу это ничего нового не раскрывает: пароль он сам
+            // сюда и положил.
+            uint8_t reply_pmk[WIFI_PMK_BYTES];
+            bool reply_pmk_valid = false;
+            for (int i = 0; i < WIFI_PMK_BYTES; i++) reply_pmk[i] = 0;
             if (!g_wifi_sdpcm_ok || g_wifi_shm == nullptr) {
                 sys_puts(console_ep, "[WIFI][JOIN] FAIL: sdpcm/IOCTL (Милстоун 4.3) не готов или нет SHM\n");
             } else {
@@ -3991,7 +4119,11 @@ int main(int argc, char *argv[]) {
                 }
                 const char *ssid = g_wifi_shm + WIFI_SHM_SSID_OFFSET;
                 const char *pass = g_wifi_shm + WIFI_SHM_PASS_OFFSET;
-                result = (uint32_t)wifi_connect(console_ep, ssid, ssid_len, pass, pass_len, &reason);
+                // Признак "в поле пароля лежит готовый PMK" — отдельным
+                // байтом, а не по длине: 32-символьный пароль законен.
+                bool pass_is_pmk = (g_wifi_shm[WIFI_SHM_PASS_IS_PMK_OFFSET] != 0);
+                result = (uint32_t)wifi_connect(console_ep, ssid, ssid_len, pass, pass_len, pass_is_pmk,
+                                                &reason, reply_pmk, &reply_pmk_valid);
                 // Фаза 5.3 (least-privilege): обнуление пароля в SHM после
                 // использования переехало в shell.cpp (сразу после того, как
                 // синхронный seL4_Call сюда возвращается) — раньше это делал
@@ -4020,7 +4152,15 @@ int main(int argc, char *argv[]) {
             }
             seL4_SetMR(0, result);
             seL4_SetMR(1, reason);
-            seL4_Reply(seL4_MessageInfo_new(0, 0, 0, 2));
+            // MR2..MR5 — PMK: 32 байта в четырёх словах по 8 (seL4_Word здесь
+            // 64-битный), MR6 — есть ли он вообще (у открытой сети нет).
+            for (int w = 0; w < 4; w++) {
+                seL4_Word packed = 0;
+                for (int b = 0; b < 8; b++) packed |= ((seL4_Word)reply_pmk[w * 8 + b]) << (b * 8);
+                seL4_SetMR(2 + w, packed);
+            }
+            seL4_SetMR(6, reply_pmk_valid ? 1u : 0u);
+            seL4_Reply(seL4_MessageInfo_new(0, 0, 0, 7));
         } else if (cmd == WIFI_CMD_SCAN) {
             uint32_t status = 1; // по умолчанию: не готово
             uint32_t events_seen = 0;
@@ -4048,6 +4188,77 @@ int main(int argc, char *argv[]) {
             seL4_SetMR(0, status);
             seL4_SetMR(1, events_seen);
             seL4_Reply(seL4_MessageInfo_new(0, 0, 0, 2));
+        } else if (cmd == WIFI_CMD_DISCONNECT) {
+            uint32_t status = 1; // 1 = нечего разрывать, ассоциации нет
+            // MR2 — проверочный режим ("wifi disconnect -t"), шелл ПРИСЫЛАЕТ
+            // ЕГО ВСЕГДА (длина сообщения 3), даже нулём: читать MR вне
+            // переданной длины нельзя, там остатки предыдущего сообщения.
+            bool keep_auto = (seL4_GetMR(2) != 0);
+            bool link_now = (g_wifi_shm != nullptr) &&
+                            ((*(volatile uint32_t*)(g_wifi_shm + WIFI_SHM_LINK_STATE_OFFSET)) != 0);
+            if (!keep_auto) {
+                // Автомат гасим В ЛЮБОМ случае, даже если линк уже опущен:
+                // иначе `wifi disconnect`, набранный сразу после разрыва, не
+                // сделал бы ровно того, зачем его набрали — через пару секунд
+                // драйвер вернул бы нас обратно в ту же сеть.
+                g_wifi_autoreconnect = false;
+                g_wifi_rc_attempt = 0;
+                g_wifi_rc_due_valid = false;
+            }
+            if (!g_wifi_sdpcm_ok) {
+                status = 2;
+            } else if (link_now) {
+                status = wifi_disassoc(console_ep) ? 0 : 2;
+                if (status == 0 && keep_auto) {
+                    // ПРОВЕРОЧНЫЙ РЕЖИМ. Мы НЕ пишем link-state сами —
+                    // именно в этом смысл: прошивка сейчас пришлёт
+                    // настоящий deauth, и опустить линк обязан обработчик
+                    // событий (issuse.txt №4). Если он молчит — `wifi
+                    // status` так и покажет UP при фактически разорванной
+                    // связи, и это прямое доказательство, что обнаружение
+                    // не работает. Так проверяется весь путь целиком:
+                    // событие -> линк вниз -> автомат -> связь назад, и при
+                    // этом НЕ надо выключать точку доступа (через неё же
+                    // идёт консоль отладки).
+                    sys_puts(console_ep, "[WIFI] ПРОВЕРКА: ассоциация разорвана по команде, link-state НЕ тронут —\n");
+                    sys_puts(console_ep, "[WIFI]   дальше всё обязан сделать сам драйвер: увидеть событие, опустить линк, вернуть связь.\n");
+                } else if (status == 0) {
+                    *(volatile uint32_t*)(g_wifi_shm + WIFI_SHM_LINK_STATE_REASON_OFFSET) = WIFI_LINK_REASON_USER_DISCONNECT;
+                    *(volatile uint32_t*)(g_wifi_shm + WIFI_SHM_LINK_STATE_OFFSET) = 0;
+                    sys_puts(console_ep, "[WIFI] ушли из сети по команде; авто-переподключение выключено до следующего wifi connect.\n");
+                }
+            }
+            seL4_SetMR(0, status);
+            seL4_Reply(seL4_MessageInfo_new(0, 0, 0, 1));
+        } else if (cmd == WIFI_CMD_LINK_INFO) {
+            uint32_t status = 1; // 1 = линка нет, спрашивать прошивку нечего
+            WifiLinkInfo li;
+            li.rssi = 0; li.channel = 0;
+            li.rssi_ok = false; li.bssid_ok = false; li.chan_ok = false;
+            for (int i = 0; i < 6; i++) li.bssid[i] = 0;
+            bool link_now = (g_wifi_shm != nullptr) &&
+                            ((*(volatile uint32_t*)(g_wifi_shm + WIFI_SHM_LINK_STATE_OFFSET)) != 0);
+            if (g_wifi_sdpcm_ok && link_now) {
+                wifi_collect_link_info(console_ep, &li);
+                // 2 = линк есть, но прошивка не ответила ни на один из трёх
+                // запросов. Это разные вещи, и шелл печатает их по-разному.
+                status = (li.rssi_ok || li.bssid_ok || li.chan_ok) ? 0 : 2;
+            }
+            uint32_t valid = (li.rssi_ok ? 1u : 0u) | (li.bssid_ok ? 2u : 0u) | (li.chan_ok ? 4u : 0u);
+            seL4_SetMR(0, status);
+            seL4_SetMR(1, (seL4_Word)(uint32_t)li.rssi); // знаковое; шелл приводит обратно к int32
+            seL4_SetMR(2, (seL4_Word)((uint32_t)li.bssid[0] | ((uint32_t)li.bssid[1] << 8) |
+                                      ((uint32_t)li.bssid[2] << 16) | ((uint32_t)li.bssid[3] << 24)));
+            seL4_SetMR(3, (seL4_Word)((uint32_t)li.bssid[4] | ((uint32_t)li.bssid[5] << 8)));
+            seL4_SetMR(4, li.channel);
+            // 0 = выключено (`wifi disconnect`), 1 = включено и креды есть
+            // (связь будет восстановлена сама), 2 = включено, но кредов нет
+            // (ещё ни одного успешного подключения — восстанавливать нечего).
+            seL4_SetMR(5, g_wifi_autoreconnect ? (g_wifi_have_creds ? 1u : 2u) : 0u);
+            seL4_SetMR(6, g_wifi_rc_attempt);
+            seL4_SetMR(7, g_wifi_rc_restored);
+            seL4_SetMR(8, valid);
+            seL4_Reply(seL4_MessageInfo_new(0, 0, 0, 9));
         } else if (cmd == WIFI_CMD_BENCHMARK_RESET) {
             seL4_BenchmarkResetLog();
             seL4_SetMR(0, 0);

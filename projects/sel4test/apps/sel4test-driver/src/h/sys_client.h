@@ -245,9 +245,10 @@ static char *next_token(char **cursor) {
 // единственная страница (SHM_PAGE_VFS), которая вообще выдаётся — см.
 // shm_pages_mask_for_role() в main.cpp.
 #define CWD_SIZE 64
-// Размер вида SHM у клиента = вся карта (см. platform.h/SHM_TOTAL_PAGES).
-// Раньше было прибито числом 16384 и разъезжалось с реальной раскладкой.
-#define SHM_TOTAL_SIZE (SHM_TOTAL_PAGES * 4096)
+// Размер вида SHM у клиента = вся карта. Определение переехало в
+// h/platform.h (единственное место), тут оставлена только эта отсылка:
+// копий этого числа в дереве быть не должно — одна такая копия в shell.cpp
+// уже стоила нам неработающего механизма знакомых сетей.
 
 static char g_cwd[CWD_SIZE] = "/root";
 
@@ -405,6 +406,21 @@ static void sys_client_init(SysClientEnv &env) {
     seL4_SetMR(0, 107); // SYS_SHM_GET
     seL4_Call(env.root_ep, seL4_MessageInfo_new(0, 0, 0, 1));
     env.shm = (char*)seL4_GetMR(0);
+}
+
+// issuse.txt №76 — зафиксировать на носитель то, что уже записано.
+// Программе, которая пишет поток (лог), это даёт возможность самой выбрать
+// цену: без вызова длина файла доходит до диска лишь на границе резерва
+// кластеров (4-64 МБ), и при сбросе платы хвост пропадает из файла. Путь
+// нужен, чтобы попасть в нужный том; маршрутизацию делает route_vfs_path().
+static inline int vfs_sync(char *shm, char *path, seL4_CPtr blk_ep, seL4_CPtr usb_storage_ep) {
+    seL4_CPtr ep = route_vfs_path(path, blk_ep, usb_storage_ep);
+    vfs_lock_with_path(shm, path, SHM_TOTAL_SIZE);
+    seL4_SetMR(0, 130);
+    seL4_Call(ep, seL4_MessageInfo_new(0, 0, 0, 1));
+    int r = (int)seL4_GetMR(0);
+    vfs_unlock();
+    return r;
 }
 
 static int vfs_syscall(int syscall_num, seL4_CPtr blk_ep) {

@@ -3,6 +3,8 @@
 #include "h/uart.h"
 #include "h/hw_timer.h"
 #include "h/platform.h"
+#include "h/fs_policy.h" // шаг 1 модели доступа: общая страница политики доступа к ФС
+#include "h/pbkdf2.h"    // шаг 3: пароли пользователей считает ТОЛЬКО root
 
 #include <sel4/sel4.h>
 #include <sel4/benchmark_utilisation_types.h> // Фаза 6.1 (SMP): seL4_BenchmarkGetThreadUtilisation, см. SYS_TOP_STATS
@@ -987,6 +989,37 @@ static constexpr seL4_Word WATCHDOG_TIMEOUT_MS[8] = {0, 0, 0, 3000, 5000, 45000,
 // аргументы). Читает root ОБЫЧНОЙ инструкцией загрузки — ни syscall'а, ни
 // шанса заблокироваться, что и есть весь смысл механизма.
 static seL4_CPtr g_driver_state_frame = 0;
+
+// Шаг 1 модели доступа (см. h/fs_policy.h/situation.txt): страница
+// политики доступа к ФС. Создаётся один раз здесь, драйверам ФС
+// отображается ТОЛЬКО ДЛЯ ЧТЕНИЯ — писать в неё вправе лишь тот, кто
+// владеет таблицей процессов.
+static seL4_CPtr g_fs_policy_frame = 0;
+static volatile seL4_Word *g_fs_policy_page = nullptr;
+// Шаг 4: страница учёта предела на процесс. RW и у root, и у драйверов ФС
+// (см. h/fs_policy.h — почему не в странице политики).
+// Шаг 5: выдать ли следующему порождаемому процессу капу ФС с битом
+// секретных поддеревьев. ГЛОБАЛ, а не параметр: у spawn_process уже
+// пятьдесят позиционных аргументов, и ещё один — прямой путь к ошибке
+// "сдвинулся на один" (так же, рядом, передаётся pcb.path, см. его
+// комментарий). Сбрасывается самим spawn_process сразу после Mint.
+static bool g_spawn_grant_secret = false;
+
+static seL4_CPtr g_fs_quota_frame = 0;
+static volatile uint64_t *g_fs_quota_page = nullptr;
+
+// Снять запись политики освободившегося pid. ОБЯЗАТЕЛЬНО на каждом пути
+// завершения процесса: pid'ы переиспользуются, и оставленная запись
+// применилась бы к СОВСЕМ ДРУГОМУ процессу, который просто занял тот же
+// номер. Ошибка была бы в обе стороны — и лишний запрет, и лишнее
+// разрешение, причём второе тихое.
+static inline void fs_policy_clear(int pid) {
+    if (pid <= 0 || pid >= FS_POLICY_MAX_PIDS) return;
+    if (g_fs_policy_page != nullptr) g_fs_policy_page[pid] = 0;
+    // Предел — тем же движением: иначе следующий процесс с этим номером
+    // унаследовал бы ОСТАТОК чужого предела, то есть почти исчерпанный.
+    if (g_fs_quota_page != nullptr) g_fs_quota_page[pid] = FS_QUOTA_UNLIMITED;
+}
 static volatile seL4_Word *g_driver_state_page = nullptr;
 
 // issuse.txt №9 — метка "где сейчас root". Обычная запись в общую
@@ -1611,6 +1644,24 @@ constexpr uint32_t PCI_CAP_ID_PCIE          = 0x10u;
 constexpr uint32_t PCI_EXT_CAP_ID_L1SS      = 0x001Eu;
 constexpr uint32_t PCIE_LINK_CONTROL_OFFSET = 0x10u;   // от начала PCIe capability
 constexpr uint32_t PCIE_ASPM_CONTROL_MASK   = 0x3u;    // Link Control [1:0]
+// issuse.txt №76 — ТАЙМАУТ ЗАВЕРШЕНИЯ ЗАПРОСА (Completion Timeout).
+// Зачем читаем: когда обращение к MMIO вставшей шины не завершается,
+// процессорное ядро залипает на самой инструкции, и отменить её нельзя —
+// обычный программный таймаут тут бесполезен. Но у PCIe есть штатный
+// механизм: запрос, на который не пришло завершение, по истечении таймаута
+// отдаётся как ОШИБКА. Если он поддержан и выключен, его включение
+// превратило бы вечное ожидание в восстановимый отказ.
+// Смещения внутри PCIe capability: Device Capabilities 2 = 0x24 (поле
+// поддержки диапазонов [3:0], бит 4 — поддержка отключения), Device
+// Control 2 = 0x28 (значение [3:0], бит 4 — отключено ли).
+// ЧЕСТНОЕ ОГРАНИЧЕНИЕ, записать сразу: таймаут относится к НЕ-ОТЛОЖЕННЫМ
+// запросам, то есть чтениям. Запись в MMIO отложенная, и если она встала
+// из-за исчерпания кредитов управления потоком, таймаут её не спасёт — а в
+// горячем пути у нас именно записи. Поэтому это диагностика, а не лечение.
+constexpr uint32_t PCIE_DEV_CAP2_OFFSET     = 0x24u;
+constexpr uint32_t PCIE_DEV_CTL2_OFFSET     = 0x28u;
+constexpr uint32_t PCIE_CTO_VALUE_MASK      = 0xFu;        // [3:0]
+constexpr uint32_t PCIE_CTO_DISABLE_BIT     = 0x10u;       // бит 4
 constexpr uint32_t PCIE_L1SS_CONTROL1_OFFSET = 0x08u;  // от начала L1SS capability
 constexpr uint32_t PCIE_L1SS_ENABLE_MASK     = 0xFu;   // Control1 [3:0]
 // Два способа добраться до конфигурации: у моста (шина 0) — прямо по
@@ -1687,9 +1738,22 @@ static void pcie_aspm_check_and_disable(bool bridge, const char *who) {
     // что успел сделать U-Boot. Старшие 16 бит (Link Status) содержат
     // RW1C-биты, поэтому пишем их НУЛЯМИ — иначе обратная запись
     // прочитанного значения сбросила бы чужие флаги ошибок линка.
-    if (lnkctl & PCIE_ASPM_CONTROL_MASK) {
-        pcie_dev_cfg_write(cap + PCIE_LINK_CONTROL_OFFSET, lnkctl & ~PCIE_ASPM_CONTROL_MASK);
-        uint32_t after = pcie_cfg_read(bridge, cap + PCIE_LINK_CONTROL_OFFSET) & 0xFFFFu;
+    // Условия "писать только если прочитали ненулевое" здесь БЫТЬ НЕ
+    // ДОЛЖНО, и раньше оно стояло — вопреки и этому комментарию, и
+    // разбору в issuse.txt №13. Разница не в эффекте (запись нуля в
+    // уже нулевое поле ничего не меняет), а в том, на что опирается
+    // выключение: с условием оно опирается на ЧТЕНИЕ, а чтение конфига
+    // PCIe — именно то место, где неверный путь тихо отдаёт не тот
+    // регистр (память проекта: собственный конфиг Root Port лежит по
+    // base+offset, а НЕ через окно ECAM index/data). При неверном пути
+    // чтение всегда давало бы ноль, запись не делалась бы никогда, а в
+    // логе стояло бы "(выключен)" — то есть "не посмотрел" под видом
+    // "выключено". Без условия выключение верно в обоих случаях.
+    pcie_dev_cfg_write(cap + PCIE_LINK_CONTROL_OFFSET, lnkctl & ~PCIE_ASPM_CONTROL_MASK);
+    uint32_t after = pcie_cfg_read(bridge, cap + PCIE_LINK_CONTROL_OFFSET) & 0xFFFFu;
+    // Печатаем, только если было что выключать или запись не принялась:
+    // на штатной загрузке (поле и так ноль) лишняя строка ни о чём.
+    if ((lnkctl & PCIE_ASPM_CONTROL_MASK) || (after & PCIE_ASPM_CONTROL_MASK)) {
         uart_puts("[ROOT] PCIe ASPM: VL805 ASPM Control после записи = ");
         uart_puthex(after & PCIE_ASPM_CONTROL_MASK);
         uart_puts((after & PCIE_ASPM_CONTROL_MASK) ? " — ЗАПИСЬ НЕ ПРИНЯЛАСЬ\n" : " (выключен)\n");
@@ -1714,10 +1778,30 @@ static void pcie_aspm_check_and_disable(bool bridge, const char *who) {
 // восстанавливать нечего (мы ничего и не меняли), а лишние обращения к
 // конфигу сразу после fundamental reset — ровно то, чего этот драйвер
 // старается избегать.
+// issuse.txt №76 — только ЧИТАЕМ и печатаем, ничего не меняем: сначала надо
+// узнать, есть ли механизм вообще и в каком он состоянии.
+static void pcie_report_completion_timeout(bool bridge, const char *who) {
+    uint32_t cap = pcie_find_cap(bridge, PCI_CAP_ID_PCIE);
+    if (cap == 0) return;
+    uint32_t cap2 = pcie_cfg_read(bridge, cap + PCIE_DEV_CAP2_OFFSET);
+    uint32_t ctl2 = pcie_cfg_read(bridge, cap + PCIE_DEV_CTL2_OFFSET) & 0xFFFFu;
+    uart_puts("[ROOT] PCIe CTO: "); uart_puts(who);
+    uart_puts(" DevCap2 = "); uart_puthex(cap2);
+    uart_puts(", DevCtl2 = "); uart_puthex(ctl2); uart_puts("\n");
+    uart_puts("[ROOT]   поддержка диапазонов = "); uart_puthex(cap2 & PCIE_CTO_VALUE_MASK);
+    uart_puts(", отключение поддержано = "); uart_puts((cap2 & PCIE_CTO_DISABLE_BIT) ? "да" : "нет");
+    uart_puts("\n");
+    uart_puts("[ROOT]   текущее значение = "); uart_puthex(ctl2 & PCIE_CTO_VALUE_MASK);
+    uart_puts(", таймаут ВЫКЛЮЧЕН = "); uart_puts((ctl2 & PCIE_CTO_DISABLE_BIT) ? "ДА" : "нет");
+    uart_puts("\n");
+}
+
 static void pcie_aspm_check_and_disable_both_ends() {
     *(volatile uint32_t*)(PLAT_PCIE_RGR1_ROOT_VADDR + PCIE_EXT_CFG_INDEX_PAGE_OFFSET) = MBOX_XHCI_RESET_DEV_ADDR;
     pcie_aspm_check_and_disable(false, "VL805");
     pcie_aspm_check_and_disable(true,  "мост");
+    pcie_report_completion_timeout(false, "VL805");
+    pcie_report_completion_timeout(true,  "мост");
 }
 
 static inline uint32_t pcie_hard_debug_read() {
@@ -2067,6 +2151,7 @@ static int abort_spawn(ProcessControlBlock &pcb, PsychAllocator &alloc, seL4_CPt
     }
     pcb.cap_tracker.count = 0;
     pcb.active = false;
+    fs_policy_clear((int)pcb.pid); // шаг 1 модели доступа: pid освобождается — политика не должна достаться следующему
     return -1;
 }
 
@@ -2355,7 +2440,23 @@ static int spawn_process(const char* name, char* elf_data, unsigned long elf_siz
     }
     if (blk_ep != 0) {
         if (is_driver == 3) check_err(seL4_CNode_Copy(child_cnode, local_blk_ep, 8, root_cnode, blk_ep, seL4_WordBits, seL4_AllRights), "Copy blk ep");
-        else check_err(seL4_CNode_Mint(child_cnode, local_blk_ep, 8, root_cnode, blk_ep, seL4_WordBits, seL4_AllRights, pid), "Mint blk ep");
+        else {
+            // Шаг 5: бит секретных поддеревьев добавляется В БЕЙДЖ КАПЫ —
+            // ровно поэтому его нельзя подделать: бейдж доставляет ядро.
+            seL4_Word fs_badge = (seL4_Word)pid | (g_spawn_grant_secret ? FS_BADGE_SECRET : 0);
+            check_err(seL4_CNode_Mint(child_cnode, local_blk_ep, 8, root_cnode, blk_ep, seL4_WordBits, seL4_AllRights, fs_badge), "Mint blk ep");
+            if (g_spawn_grant_secret) {
+                // Шаг 5: тот же признак — ВТОРЫМ носителем, в слове
+                // процесса. Нужен для прокси-вызовов: там бейдж всегда 0, и
+                // по нему "root за этого клиента" от "сам root" не
+                // отличить (см. FS_POLICY_SECRET_GRANTED).
+                if (g_fs_policy_page != nullptr && pid > 0 && pid < FS_POLICY_MAX_PIDS) {
+                    g_fs_policy_page[pid] |= FS_POLICY_SECRET_GRANTED;
+                }
+                uart_puts("[ROOT] процесс получил капу на секретные поддеревья: ");
+                uart_puts(name); uart_puts("\n");
+            }
+        }
     }
     if (net_cmd_send_ep != 0) check_err(seL4_CNode_Mint(child_cnode, local_net_send_ep, 8, root_cnode, net_cmd_send_ep, seL4_WordBits, seL4_AllRights, pid), "Mint net send ep");
     if (irq_handler != 0) check_err(seL4_CNode_Copy(child_cnode, local_irq_handler, 8, root_cnode, irq_handler, seL4_WordBits, seL4_AllRights), "Copy IRQ handler");
@@ -2886,6 +2987,34 @@ static int spawn_process(const char* name, char* elf_data, unsigned long elf_siz
             if (g_driver_state_page != nullptr && is_driver >= 1 && is_driver <= 7) {
                 g_driver_state_page[(seL4_Word)is_driver * (DRIVER_STATE_SLOT_STRIDE / sizeof(seL4_Word))] = DRIVER_STATE_BUSY;
             }
+        }
+
+        // Шаг 1 модели доступа — страница политики ФС, ТОЛЬКО ДРАЙВЕРАМ ФС
+        // и ТОЛЬКО ДЛЯ ЧТЕНИЯ (seL4_CanRead). Почему именно так:
+        //   * только драйверам ФС — остальным она не нужна, а лишнее
+        //     отображение это лишняя поверхность (Фаза 5, least-privilege);
+        //   * только для чтения — драйвер, умеющий писать в политику, мог бы
+        //     расширить права звонящему, и вся проверка защищала бы лишь от
+        //     честных клиентов.
+        // Кэшируемость обязана совпадать с root'овским отображением.
+        if (g_fs_policy_frame != 0 && (is_driver == 3 || is_driver == 6)) {
+            uintptr_t fs_policy_vaddr = (is_driver == 6) ? PLAT_FS_POLICY_USB_VADDR : PLAT_FS_POLICY_VADDR;
+            seL4_CPtr fs_policy_child = alloc_and_track_cap(alloc, pcb);
+            check_err(seL4_CNode_Copy(root_cnode, fs_policy_child, seL4_WordBits,
+                                      root_cnode, g_fs_policy_frame, seL4_WordBits, seL4_AllRights), "Copy FS Policy Frame Cap");
+            check_err(seL4_ARM_Page_Map(fs_policy_child, child_vspace, fs_policy_vaddr,
+                                        seL4_CanRead, seL4_ARM_Default_VMAttributes), "Map FS Policy Page to FS Driver");
+            child_ipc_ptr->msg[BOOT_FS_POLICY_PRESENT] = 1;
+        }
+        // Шаг 4: страница учёта — тем же драйверам, но НА ЗАПИСЬ: счётчик
+        // уменьшает именно драйвер, в точке выделения кластеров.
+        if (g_fs_quota_frame != 0 && (is_driver == 3 || is_driver == 6)) {
+            uintptr_t qv = (is_driver == 6) ? PLAT_FS_QUOTA_USB_VADDR : PLAT_FS_QUOTA_VADDR;
+            seL4_CPtr q_child = alloc_and_track_cap(alloc, pcb);
+            check_err(seL4_CNode_Copy(root_cnode, q_child, seL4_WordBits,
+                                      root_cnode, g_fs_quota_frame, seL4_WordBits, seL4_AllRights), "Copy FS Quota Frame Cap");
+            check_err(seL4_ARM_Page_Map(q_child, child_vspace, qv,
+                                        seL4_AllRights, seL4_ARM_Default_VMAttributes), "Map FS Quota Page to FS Driver");
         }
 
         if (is_driver == 1) { // UART
@@ -3646,6 +3775,7 @@ static void reap_clone_threads_of(int owner_pid, PsychAllocator &alloc, seL4_CPt
         }
         pcbs[t].cap_tracker.count = 0;
         pcbs[t].active = false;
+        fs_policy_clear(t);
     }
 }
 
@@ -3878,12 +4008,31 @@ static void generic_recover_process(int pid, seL4_CPtr ep, seL4_CPtr med_ep, Psy
     }
 
     for (int i = 1; i < 256; i++) {
-        if (pcbs[i].active && pcbs[i].waiting_for == pid) { 
+        if (pcbs[i].active && pcbs[i].waiting_for == pid) {
             pcbs[i].waiting_for = 0;
+            // Нулевая капа здесь — не норма, а потерянный канал ответа:
+            // ждущий останется заблокированным навсегда, и раньше это
+            // выглядело как ошибка ядра "Source slot invalid or empty" от
+            // имени ROOT, без указания виновника. Печатаем прямо.
+            if (pcbs[i].reply_cap == 0) {
+                uart_puts("[ROOT] ВНИМАНИЕ: процесс pid=");
+                uart_putdec(i);
+                uart_puts(" ждал завершения pid=");
+                uart_putdec(pid);
+                uart_puts(", но его канал ответа потерян — разбудить его нечем.\n");
+                continue;
+            }
             seL4_SetMR(0, 0);
             seL4_Send(pcbs[i].reply_cap, seL4_MessageInfo_new(0, 0, 0, 1));
             seL4_CNode_Delete(root_cnode, pcbs[i].reply_cap, seL4_WordBits);
-            
+            // БЕЗ ЭТОЙ СТРОКИ ИНДЕКС СЛОТА ТЕРЯЛСЯ НАВСЕГДА. Delete
+            // освобождает capability в CNode, но PsychAllocator переиспользует
+            // только те индексы, которые ему вернули через free(); обнуление
+            // поля PCB индекс не возвращает. Парный цикл на пути SYS_EXIT
+            // ниже всегда делал free(), а этот — нет, хотя отличались они
+            // ровно этой строкой: по одному потерянному слоту на каждого
+            // ожидающего при каждом восстановлении.
+            alloc.free(pcbs[i].reply_cap);
             pcbs[i].reply_cap = 0;
         }
     }
@@ -4042,6 +4191,7 @@ static void generic_recover_process(int pid, seL4_CPtr ep, seL4_CPtr med_ep, Psy
     }
 
     pcbs[pid].active = false;
+    fs_policy_clear(pid);
 }
 
 // Фаза 9.B (см. ROADMAP.md): простой int со знаком — simple_atoi (см.
@@ -4054,6 +4204,286 @@ static int simple_atoi_signed(const char *str) {
     while (*str >= '0' && *str <= '9') { res = res * 10 + (*str - '0'); str++; }
     return neg ? -res : res;
 }
+
+// --- ШАГ 2: /etc/users (только имя->номер здесь) и /etc/acl ---
+// Истина — файлы; страница политики лишь производная от них. Поэтому
+// разбор живёт в root: он единственный, кто вправе писать страницу, и он
+// же читает /etc без подписи (см. load_text_config_from_disk — решение
+// 2026-08-16, конфиги обязаны правиться на плате).
+// ЧЕСТНОЕ ОГРАНИЧЕНИЕ, записанное сразу: файлы не подписаны, и физический
+// доступ к карте ломает любую такую схему — защита здесь про РАЗДЕЛЕНИЕ
+// ПОЛЬЗОВАТЕЛЕЙ, а не про владельца карты.
+constexpr int FS_USERS_MAX = 16;
+struct FsUserRec {
+    char     name[24];
+    uint8_t  uid;
+    uint8_t  level;
+    uint32_t iters;              // число итераций PBKDF2, хранится в файле
+    uint8_t  salt[16];
+    uint8_t  hash[32];
+    bool     has_secret;         // есть ли пара соль+хеш (у записи без них вход невозможен)
+    bool     used;
+};
+static FsUserRec g_fs_users[FS_USERS_MAX];
+
+static int fs_users_find(const char *name) {
+    for (int i = 0; i < FS_USERS_MAX; i++) {
+        if (!g_fs_users[i].used) continue;
+        if (strcmp(g_fs_users[i].name, name) == 0) return i;
+    }
+    return -1;
+}
+
+// Выделить слот под префикс, переиспользуя уже лежащий такой же путь.
+// Возвращает индекс или -1, если слоты кончились.
+static int fs_policy_prefix_slot(const char *path) {
+    if (g_fs_policy_page == nullptr) return -1;
+    int free_slot = -1;
+    for (int sl = 0; sl < FS_POLICY_PREFIX_SLOTS; sl++) {
+        volatile char *cand = (volatile char *)g_fs_policy_page
+                            + FS_POLICY_PREFIX_BASE + sl * FS_POLICY_PREFIX_LEN;
+        if (cand[0] == '\0') { if (free_slot < 0) free_slot = sl; continue; }
+        int i = 0;
+        while (i < FS_POLICY_PREFIX_LEN - 1 && cand[i] != '\0' && cand[i] == path[i]) i++;
+        if (cand[i] == '\0' && path[i] == '\0') return sl;
+    }
+    if (free_slot < 0) return -1;
+    volatile char *dst = (volatile char *)g_fs_policy_page
+                       + FS_POLICY_PREFIX_BASE + free_slot * FS_POLICY_PREFIX_LEN;
+    int i = 0;
+    for (; i < FS_POLICY_PREFIX_LEN - 1 && path[i] != '\0'; i++) dst[i] = path[i];
+    dst[i] = '\0';
+    return free_slot;
+}
+
+static int fs_policy_add_rule(uint8_t kind, uint8_t id, int prefix_idx, uint8_t rights) {
+    if (g_fs_policy_page == nullptr) return -2;
+    for (int i = 0; i < FS_POLICY_RULE_SLOTS; i++) {
+        volatile uint8_t *r = (volatile uint8_t *)g_fs_policy_page + FS_POLICY_RULE_BASE + i * 4;
+        if (r[0] != FS_SUBJ_NONE) continue;
+        // Порядок записи: сначала всё, что описывает правило, и ТОЛЬКО
+        // ПОТОМ вид субъекта — именно по нему драйвер решает, что слот
+        // занят. Иначе он мог бы увидеть полузаполненное правило.
+        r[1] = id; r[2] = (uint8_t)prefix_idx; r[3] = rights;
+        r[0] = kind;
+        return 0;
+    }
+    return -3;
+}
+
+static void fs_policy_drop_rules_of(uint8_t kind, uint8_t id) {
+    if (g_fs_policy_page == nullptr) return;
+    for (int i = 0; i < FS_POLICY_RULE_SLOTS; i++) {
+        volatile uint8_t *r = (volatile uint8_t *)g_fs_policy_page + FS_POLICY_RULE_BASE + i * 4;
+        if (r[0] == kind && r[1] == id) r[0] = FS_SUBJ_NONE;
+    }
+}
+
+// --- ШАГ 3: пароли пользователей. Считает и проверяет ТОЛЬКО root ---
+// Шелл не должен видеть содержимое /etc/users вовсе: ограниченный
+// пользователь иначе унёс бы хеши и перебирал их офлайн, и вся схема
+// сводилась бы к стойкости одного пароля против локального перебора.
+constexpr uint32_t FS_PBKDF2_ITERS = 4096; // как у WPA2 — тот же проверенный на железе код
+constexpr int      FS_SALT_LEN     = 16;
+constexpr int      FS_HASH_LEN     = 32;
+
+static void fs_hex_encode(const uint8_t *in, int n, char *out) {
+    static const char hx[] = "0123456789abcdef";
+    for (int i = 0; i < n; i++) { out[i*2] = hx[(in[i] >> 4) & 0xF]; out[i*2+1] = hx[in[i] & 0xF]; }
+    out[n*2] = '\0';
+}
+static int fs_hex_val(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+static bool fs_hex_decode(const char *in, uint8_t *out, int n) {
+    for (int i = 0; i < n; i++) {
+        int hi = fs_hex_val(in[i*2]), lo = fs_hex_val(in[i*2+1]);
+        if (hi < 0 || lo < 0) return false;
+        out[i] = (uint8_t)((hi << 4) | lo);
+    }
+    return true;
+}
+
+// Соль. ЧЕСТНО О КАЧЕСТВЕ: настоящего источника случайности на плате у нас
+// нет, поэтому соль собирается из счётчика времени, uptime и собственного
+// счётчика вызовов. Соль нужна не для секретности, а чтобы один и тот же
+// пароль у двух пользователей давал разные хеши и чтобы не годились
+// заранее посчитанные таблицы — для этого достаточно НЕПОВТОРЯЕМОСТИ, а не
+// непредсказуемости. Записано прямо здесь, чтобы никто потом не принял это
+// за криптографически стойкий генератор.
+// Число в строку (uart_putdec печатает в консоль, а нам нужно В БУФЕР).
+static int fs_fmt_dec(char *out, uint64_t v) {
+    char rev[24]; int r = 0;
+    if (v == 0) rev[r++] = '0';
+    while (v > 0) { rev[r++] = (char)('0' + (v % 10)); v /= 10; }
+    int n = 0; while (r > 0) out[n++] = rev[--r];
+    return n;
+}
+
+static uint32_t g_fs_salt_counter = 0;
+static void fs_make_salt(uint8_t *salt) {
+    uint64_t t = hw_timer_get_uptime_ms();
+    uint64_t c = ++g_fs_salt_counter;
+    for (int i = 0; i < FS_SALT_LEN; i++) {
+        uint64_t mix = t * 0x9E3779B97F4A7C15ull + c * 0xBF58476D1CE4E5B9ull + (uint64_t)i * 0x94D049BB133111EBull;
+        mix ^= mix >> 31;
+        salt[i] = (uint8_t)(mix & 0xFF);
+        t = mix;
+    }
+}
+
+// Записать /etc/users целиком (у драйверов нет дописывания — тот же приём,
+// что у знакомых сетей Wi-Fi в шелле).
+static bool fs_users_write_file(seL4_CPtr blk_ep) {
+    static char out[4096];
+    int n = 0;
+    for (int i = 0; i < FS_USERS_MAX; i++) {
+        if (!g_fs_users[i].used) continue;
+        char salt_hex[FS_SALT_LEN * 2 + 1], hash_hex[FS_HASH_LEN * 2 + 1];
+        fs_hex_encode(g_fs_users[i].salt, FS_SALT_LEN, salt_hex);
+        fs_hex_encode(g_fs_users[i].hash, FS_HASH_LEN, hash_hex);
+        // <имя>|<номер>|<уровень>|<итерации>|<соль>|<хеш>
+        const char *nm = g_fs_users[i].name;
+        for (int k = 0; nm[k] && n < (int)sizeof(out) - 200; k++) out[n++] = nm[k];
+        out[n++] = '|'; n += fs_fmt_dec(out + n, (uint64_t) g_fs_users[i].uid);
+        out[n++] = '|'; n += fs_fmt_dec(out + n, (uint64_t) g_fs_users[i].level);
+        out[n++] = '|'; n += fs_fmt_dec(out + n, (uint64_t) g_fs_users[i].iters);
+        out[n++] = '|'; for (int k = 0; salt_hex[k]; k++) out[n++] = salt_hex[k];
+        out[n++] = '|'; for (int k = 0; hash_hex[k]; k++) out[n++] = hash_hex[k];
+        out[n++] = '\n';
+    }
+    out[n] = '\0';
+
+    char *shm = rootserver_shm_base;
+    strncpy(shm, PATH_USERS, 63);
+    shm[63] = '\0';
+    for (int i = 0; i < n; i++) shm[VFS_PAYLOAD_OFFSET + i] = out[i];
+    flush_rootserver_shm();
+    seL4_SetMR(0, 113); // SYS_WRITE_FILE
+    seL4_SetMR(1, (seL4_Word)n);
+    seL4_SetMR(2, 0);   // от своего имени, не за кого-то (см. fs_policy_subject)
+    seL4_Call(blk_ep, seL4_MessageInfo_new(0, 0, 0, 3));
+    return seL4_GetMR(0) == 0;
+}
+
+// Полностью перечитать /etc/users и /etc/acl и опубликовать правила.
+// Правила на ПРОЦЕССЫ (pid:N) при перечитывании НЕ трогаются: они заданы
+// на время жизни процесса, а файл о них ничего не знает.
+static int fs_policy_reload_acl(seL4_CPtr blk_ep) {
+    if (g_fs_policy_page == nullptr) return -2;
+    static char buf[8192];
+
+    for (int i = 0; i < FS_USERS_MAX; i++) g_fs_users[i].used = false;
+    int ulen = load_text_config_from_disk(blk_ep, PATH_USERS, buf);
+    if (ulen > 0) {
+        if (ulen >= (int)sizeof(buf)) ulen = sizeof(buf) - 1;
+        buf[ulen] = '\0';
+        char *line = buf;
+        while (line && *line) {
+            char *nl = line; while (*nl && *nl != '\n') nl++;
+            bool more = (*nl == '\n'); *nl = '\0';
+            if (*line != '#' && *line != '\0' && *line != '\r') {
+                // <имя>|<номер>|<уровень>|<итерации>|<соль>|<хеш>
+                char *f[6] = {line, nullptr, nullptr, nullptr, nullptr, nullptr};
+                int nf = 1;
+                for (char *q = line; *q; q++) if (*q == '|' && nf < 6) { *q = '\0'; f[nf++] = q + 1; }
+                if (nf >= 3) {
+                    for (int i = 0; i < FS_USERS_MAX; i++) {
+                        if (g_fs_users[i].used) continue;
+                        strncpy(g_fs_users[i].name, f[0], sizeof(g_fs_users[i].name) - 1);
+                        g_fs_users[i].name[sizeof(g_fs_users[i].name) - 1] = '\0';
+                        g_fs_users[i].uid   = (uint8_t)simple_atoi_signed(f[1]);
+                        g_fs_users[i].level = (uint8_t)simple_atoi_signed(f[2]);
+                        g_fs_users[i].iters = (nf >= 4) ? (uint32_t)simple_atoi_signed(f[3]) : FS_PBKDF2_ITERS;
+                        g_fs_users[i].has_secret = false;
+                        if (nf >= 6 && f[4] && f[5]) {
+                            // Хвостовой '\r' от файла, созданного где-то ещё.
+                            for (char *q = f[5]; *q; q++) if (*q == '\r') { *q = '\0'; break; }
+                            if (fs_hex_decode(f[4], g_fs_users[i].salt, FS_SALT_LEN) &&
+                                fs_hex_decode(f[5], g_fs_users[i].hash, FS_HASH_LEN)) {
+                                g_fs_users[i].has_secret = true;
+                            } else {
+                                uart_puts("[ROOT] /etc/users: соль или хеш не разобраны, вход этому пользователю закрыт: ");
+                                uart_puts(g_fs_users[i].name); uart_puts("\n");
+                            }
+                        }
+                        g_fs_users[i].used  = true;
+                        break;
+                    }
+                }
+            }
+            line = more ? nl + 1 : nullptr;
+        }
+    }
+
+    // Чистим ТОЛЬКО правила на пользователей и все слоты префиксов,
+    // которые после этого окажутся никому не нужны. Проще и честнее:
+    // стираем префиксы целиком и заводим заново — их всего 16, а правила
+    // на процессы перезаполнят свои слоты сами при следующей установке.
+    for (int i = 0; i < FS_POLICY_RULE_SLOTS; i++) {
+        volatile uint8_t *r = (volatile uint8_t *)g_fs_policy_page + FS_POLICY_RULE_BASE + i * 4;
+        if (r[0] == FS_SUBJ_USER || r[0] == FS_SUBJ_SECRET) r[0] = FS_SUBJ_NONE;
+    }
+
+    int alen = load_text_config_from_disk(blk_ep, PATH_ACL, buf);
+    if (alen <= 0) return 0; // файла нет — правил нет, это норма
+    if (alen >= (int)sizeof(buf)) alen = sizeof(buf) - 1;
+    buf[alen] = '\0';
+
+    int loaded = 0;
+    char *line = buf;
+    while (line && *line) {
+        char *nl = line; while (*nl && *nl != '\n') nl++;
+        bool more = (*nl == '\n'); *nl = '\0';
+        char *p = line;
+        while (*p == ' ' || *p == '\t' || *p == '\r') p++;
+        if (*p != '#' && *p != '\0') {
+            // <субъект>|<путь>|<права>
+            char *subj = p, *path = nullptr, *rights_s = nullptr;
+            for (char *q = p; *q; q++) {
+                if (*q != '|') continue;
+                *q = '\0';
+                if (!path) path = q + 1; else if (!rights_s) { rights_s = q + 1; break; }
+            }
+            if (path && rights_s) {
+                // хвостовой '\r' и пробелы — файл мог быть создан где угодно
+                for (char *q = rights_s; *q; q++) if (*q == '\r' || *q == ' ') { *q = '\0'; break; }
+                uint8_t rights = 0;
+                if (fs_rights_parse(rights_s, &rights)) {
+                    uint8_t kind = FS_SUBJ_USER;
+                    int id = -1;
+                    if (strcmp(subj, "secret") == 0) {
+                        // Шаг 5: объявление СЕКРЕТНОГО поддерева. Это не
+                        // субъект и не выдача прав: строка лишь говорит
+                        // "сюда нельзя никому без отдельной капы".
+                        kind = FS_SUBJ_SECRET; id = 0;
+                    } else if (subj[0]=='p' && subj[1]=='i' && subj[2]=='d' && subj[3]==':') {
+                        kind = FS_SUBJ_PID; id = simple_atoi_signed(subj + 4);
+                    } else {
+                        int ui = fs_users_find(subj);
+                        if (ui >= 0) id = g_fs_users[ui].uid;
+                    }
+                    int pidx = (path[0] == '/' && path[1] == '\0') ? FS_POLICY_PREFIX_NONE
+                                                                   : fs_policy_prefix_slot(path);
+                    if (id >= 0 && id < 256 && pidx >= 0) {
+                        if (fs_policy_add_rule(kind, (uint8_t)id, pidx, rights) == 0) loaded++;
+                    } else {
+                        uart_puts("[ROOT] /etc/acl: строка пропущена (неизвестный субъект или нет слота под путь): ");
+                        uart_puts(subj); uart_puts("\n");
+                    }
+                } else {
+                    uart_puts("[ROOT] /etc/acl: непонятные права, строка пропущена\n");
+                }
+            }
+        }
+        line = more ? nl + 1 : nullptr;
+    }
+    return loaded;
+}
+
 
 // Фаза 9.B (см. ROADMAP.md): читает /etc/init.conf и автозапускает
 // перечисленные там сервисы (например /service/balancer.elf) — вызывается
@@ -5140,6 +5570,24 @@ int main(int argc, char *argv[]) {
                               seL4_AllRights, seL4_ARM_Default_VMAttributes) == seL4_NoError) {
             g_driver_state_page = (volatile seL4_Word *)PLAT_DRIVER_STATE_ROOT_VADDR;
             for (int i = 0; i < 4096 / (int)sizeof(seL4_Word); i++) g_driver_state_page[i] = DRIVER_STATE_BUSY;
+            // issuse.txt №53/№9 — ФИЗИЧЕСКИЙ АДРЕС ДЛЯ ЧТЕНИЯ ПО JTAG.
+            // Страница берётся из untyped, поэтому её paddr меняется от
+            // загрузки к загрузке, и без этой строки найти её извне
+            // нечем. А найти нужно: память читается через mem_ap БЕЗ
+            // остановки ядер, то есть работает ровно в том случае, ради
+            // которого в №53 предлагалось развести базы линковки
+            // драйверов — когда плата встала и халтить ядро нельзя.
+            // Причём здесь лежит больше, чем дал бы голый PC из EDPCSR:
+            // состояние, счётчик прогресса и ШАГ каждого драйвера плюс
+            // признак живости root'а и его последний шаг (раскладка —
+            // common.h, DRIVER_STATE_*). Процесс называется данными, а не
+            // угадывается по адресу.
+            seL4_ARM_Page_GetAddress_t dstate_addr = seL4_ARM_Page_GetAddress(g_driver_state_frame);
+            if (dstate_addr.error == seL4_NoError) {
+                uart_puts("[ROOT] Страница состояния драйверов: физический адрес = ");
+                uart_puthex(dstate_addr.paddr);
+                uart_puts(" (читать по JTAG: halt ядра, затем mdw phys; раскладка слотов — common.h/DRIVER_STATE_*)\n");
+            }
         } else {
             // Не смертельно: без страницы механизм просто вырождается в
             // прежнее поведение — driver_state_read() всегда возвращает
@@ -5149,6 +5597,52 @@ int main(int argc, char *argv[]) {
             uart_puts("[ROOT] ВНИМАНИЕ: не удалось создать общую страницу состояния драйверов — перенос между ядрами останется без защиты, Suspend вне ядра 0 будет отклоняться (issuse.txt №74/б).\n");
             g_driver_state_frame = 0;
             g_driver_state_page = nullptr;
+        }
+    }
+
+    // Шаг 1 модели доступа — страница политики доступа к ФС
+    // (h/fs_policy.h). Та же схема, что у страницы состояния драйверов
+    // выше, и та же кэшируемость по той же причине (issuse.txt №41:
+    // "некэшируемо" здесь означает DEVICE_nGnRnE со строгим порядком
+    // относительно устройств).
+    // БЕЗ ЭТОЙ СТРАНИЦЫ система работает ровно как раньше: драйверы
+    // видят BOOT_FS_POLICY_PRESENT == 0 и никого не ограничивают.
+    {
+        g_fs_policy_frame = alloc.alloc_slot();
+        if (g_fs_policy_frame != 0 &&
+            ram_retype(normal_untyped, seL4_ARM_SmallPageObject, 0, root_cnode, 0, 0, g_fs_policy_frame, 1) == seL4_NoError &&
+            seL4_ARM_Page_Map(g_fs_policy_frame, root_vspace, PLAT_FS_POLICY_ROOT_VADDR,
+                              seL4_AllRights, seL4_ARM_Default_VMAttributes) == seL4_NoError) {
+            g_fs_policy_page = (volatile seL4_Word *)PLAT_FS_POLICY_ROOT_VADDR;
+            // Ноль во всей странице = ни одной записи = никто не ограничен.
+            for (int i = 0; i < 4096 / (int)sizeof(seL4_Word); i++) g_fs_policy_page[i] = 0;
+            seL4_ARM_Page_GetAddress_t fsp_addr = seL4_ARM_Page_GetAddress(g_fs_policy_frame);
+            if (fsp_addr.error == seL4_NoError) {
+                uart_puts("[ROOT] Страница политики доступа к ФС: физический адрес = ");
+                uart_puthex(fsp_addr.paddr);
+                uart_puts(" (раскладка — h/fs_policy.h)\n");
+            }
+        } else {
+            uart_puts("[ROOT] ВНИМАНИЕ: не удалось создать страницу политики доступа к ФС — ограничения прав работать не будут (поведение как до модели доступа).\n");
+            g_fs_policy_frame = 0;
+            g_fs_policy_page = nullptr;
+        }
+    }
+
+    // Шаг 4 модели доступа — страница учёта предела на процесс.
+    {
+        g_fs_quota_frame = alloc.alloc_slot();
+        if (g_fs_quota_frame != 0 &&
+            ram_retype(normal_untyped, seL4_ARM_SmallPageObject, 0, root_cnode, 0, 0, g_fs_quota_frame, 1) == seL4_NoError &&
+            seL4_ARM_Page_Map(g_fs_quota_frame, root_vspace, PLAT_FS_QUOTA_ROOT_VADDR,
+                              seL4_AllRights, seL4_ARM_Default_VMAttributes) == seL4_NoError) {
+            g_fs_quota_page = (volatile uint64_t *)PLAT_FS_QUOTA_ROOT_VADDR;
+            // По умолчанию предела нет ни у кого — поведение прежнее.
+            for (int i = 0; i < 4096 / (int)sizeof(uint64_t); i++) g_fs_quota_page[i] = FS_QUOTA_UNLIMITED;
+        } else {
+            uart_puts("[ROOT] ВНИМАНИЕ: страница учёта предела на процесс не создана — предел работать не будет.\n");
+            g_fs_quota_frame = 0;
+            g_fs_quota_page = nullptr;
         }
     }
 
@@ -5581,6 +6075,21 @@ int main(int argc, char *argv[]) {
                                     + DRIVER_STATE_WORD_ROOT_ALIVE]++;
             }
 
+            // Потеря слотов CNode (пул возврата был полон) — сообщаем ОДИН
+            // раз, но с текущим числом. Без этого исчерпание слотов
+            // проявляется много позже и совсем в другом месте: отказом
+            // спавна с "KERNEL PANIC: Out of CSlots", без следа причины.
+            {
+                static bool lost_slots_reported = false;
+                int lost = alloc.lost_slot_count();
+                if (lost > 0 && !lost_slots_reported) {
+                    lost_slots_reported = true;
+                    uart_puts("[ROOT] ВНИМАНИЕ: пул возврата слотов CNode переполнялся, потеряно индексов = ");
+                    uart_putdec(lost);
+                    uart_puts(". Запас слотов конечен; при повторении спавн в итоге откажет (см. FREE_POOL_SIZE в h/allocator.h).\n");
+                }
+            }
+
             if (sender_badge & DRIVER_LIVENESS_BLK_BADGE)  g_driver_last_seen_ms[3] = watchdog_now_ms;
             if (sender_badge & DRIVER_LIVENESS_NET_BADGE)  g_driver_last_seen_ms[4] = watchdog_now_ms;
             if (sender_badge & DRIVER_LIVENESS_WIFI_BADGE) g_driver_last_seen_ms[5] = watchdog_now_ms;
@@ -5659,7 +6168,21 @@ int main(int argc, char *argv[]) {
                 seL4_Call(usb_cmd_ep, seL4_MessageInfo_new(0, 0, 0, 2));
                 uart_puts("[WATCHDOG] Отложенная переэнумерация вернула статус = "); uart_puthex(seL4_GetMR(0)); uart_puts("\n");
                 g_driver_progress_seen_ms[6] = 0;
-                g_usb_reset_attempts = 0;
+                // ЗДЕСЬ НЕЛЬЗЯ ОБНУЛЯТЬ g_usb_reset_attempts. Раньше стояло
+                // именно это, и предохранитель сбросов был недостижим:
+                // каждый стопор заканчивался возвратом драйвера в Recv ->
+                // отложенной переэнумерацией -> обнулением, поэтому счётчик
+                // не поднимался выше 2 при пределе 3. Проверено искусственным
+                // стопором 2026-11-10: 6 стопоров, 12 сбросов шины, НИ ОДНОГО
+                // срабатывания предела.
+                // Суть ошибки (третий случай одного класса за issuse.txt №9):
+                // "драйвер дошёл до своего Recv" — это НЕ доказательство
+                // здоровья шины, а ровно тот признак жизни, после которого
+                // стопор повторяется. Единственное законное обнуление —
+                // правило устойчивой тишины выше (признак живости USB,
+                // пришедший не раньше чем через USB_RESET_SUCCESS_QUIET_MS
+                // после последнего сброса); оно же сам предохранитель и
+                // перевзводит, когда шина действительно починилась.
             }
 
             for (int wd_driver = 3; wd_driver <= 6; wd_driver++) {
@@ -5738,9 +6261,13 @@ int main(int argc, char *argv[]) {
                 // Ограничитель для usb_driver: если шина мертва
                 // по-настоящему, сброс не поможет ни с первого раза, ни с
                 // десятого, а повторять его каждые WATCHDOG_TIMEOUT_MS[6]
-                // значит бесконечно дёргать PERST и забивать лог. Счётчик
-                // обнуляется, как только приходит хоть один настоящий
-                // liveness-сигнал от usb_driver (см. выше по циклу).
+                // значит бесконечно дёргать PERST и забивать лог.
+                // Счётчик обнуляется ТОЛЬКО по правилу устойчивой тишины:
+                // liveness-сигнал от usb_driver, пришедший не раньше чем
+                // через USB_RESET_SUCCESS_QUIET_MS после последнего сброса
+                // (см. выше по циклу). "Хоть один признак жизни" тут не
+                // годится: это и есть тот самый признак, после которого
+                // стопор повторяется.
                 // Проверяем ДО печати "auto-recovering" — иначе она сама
                 // стала бы тем самым бесконечным потоком в логе.
                 if (wd_driver == 6 && RPI4_ENABLE_USB && g_usb_reset_attempts >= USB_RESET_MAX_CONSECUTIVE) {
@@ -6219,13 +6746,38 @@ int main(int argc, char *argv[]) {
             
             case SYS_WAIT: {
                 int target_pid = arg1;
+                // ОЖИДАНИЕ САМОГО СЕБЯ — вечная блокировка. Процесс ждал бы
+                // собственного завершения, которое не может наступить, пока
+                // он спит в этом вызове. Отвечаем так же, как на "процесс
+                // уже мёртв": ждать нечего, вызывающий продолжает работу.
+                // Молча не пропускаем — это всегда ошибка в программе.
+                if (target_pid == sender_pid) {
+                    uart_puts("[ROOT] ВНИМАНИЕ: pid=");
+                    uart_putdec(sender_pid);
+                    uart_puts(" попытался дождаться самого себя — это вечная блокировка, отвечаю сразу.\n");
+                    seL4_SetMR(0, 0);
+                    seL4_Reply(seL4_MessageInfo_new(0, 0, 0, 1));
+                    break;
+                }
                 // Проверяем, жив ли еще процесс, которого мы хотим ждать
                 if (target_pid > 0 && target_pid < 256 && pcbs[target_pid].active) {
-                    pcbs[sender_pid].waiting_for = target_pid;
-
-                    // Сохраняем "канал возврата" к заснувшему процессу
+                    // Сохраняем "канал возврата" к заснувшему процессу.
+                    // Слот берём ДО того, как помечать процесс ожидающим:
+                    // при исчерпании слотов alloc_slot() отдаёт 0, и
+                    // SaveCaller в нулевой слот не сохранил бы ничего, а
+                    // процесс остался бы помечен ожидающим с нулевым каналом
+                    // ответа — то есть заблокированным навсегда, и разбудить
+                    // его было бы нечем (см. проверки на нулевую капу в
+                    // generic_recover_process и на пути SYS_EXIT).
                     seL4_CPtr wait_reply = alloc.alloc_slot();
+                    if (wait_reply == 0) {
+                        uart_puts("[ROOT] ОШИБКА: нет свободных слотов CNode под канал ответа SYS_WAIT — отказываю вместо вечной блокировки.\n");
+                        seL4_SetMR(0, (seL4_Word)-1);
+                        seL4_Reply(seL4_MessageInfo_new(0, 0, 0, 1));
+                        break;
+                    }
                     seL4_CNode_SaveCaller(root_cnode, wait_reply, seL4_WordBits);
+                    pcbs[sender_pid].waiting_for = target_pid;
                     pcbs[sender_pid].reply_cap = wait_reply;
                     continue;
                 } else {
@@ -6469,6 +7021,7 @@ int main(int argc, char *argv[]) {
                     pcb.cap_tracker.count = 0;
 
                     pcb.active = false;
+                    fs_policy_clear((int)pcb.pid);
                 }
                 // Не отвечаем на этот вызов, т.к. поток уничтожается
                 break;
@@ -6487,6 +7040,25 @@ int main(int argc, char *argv[]) {
                 for (int i = 0; i < 24; i++) {
                     name_ptr[i] = seL4_GetMR(i + 1);
                 }
+
+                // Шаг 5: MR25 — просьба выдать ребёнку капу ФС с битом
+                // секретных поддеревьев (`exec -s`). Даём ТОЛЬКО
+                // привилегированному звонящему: иначе ограниченный
+                // пользователь получал бы секретное поддерево одной
+                // командой, и вся затея теряла бы смысл.
+                bool want_secret = (seL4_MessageInfo_get_length(recv_info) >= 26) && (seL4_GetMR(25) != 0);
+                if (want_secret) {
+                    bool caller_privileged = true;
+                    if (g_fs_policy_page != nullptr && sender_pid > 0 && sender_pid < FS_POLICY_MAX_PIDS) {
+                        seL4_Word cw = g_fs_policy_page[sender_pid];
+                        if (cw & FS_POLICY_VALID) caller_privileged = (cw & FS_POLICY_PRIVILEGED) != 0;
+                    }
+                    if (!caller_privileged) {
+                        uart_puts("[ROOT] отказ exec -s: звонящий не привилегирован, капа на секретные поддеревья не выдана\n");
+                        want_secret = false;
+                    }
+                }
+                g_spawn_grant_secret = want_secret;
                 app_name_and_args[255] = '\0'; // Защита
 
                 // Отделяем имя приложения от аргументов
@@ -6612,9 +7184,20 @@ int main(int argc, char *argv[]) {
                         // респавне (см. ProcessControlBlock::path) — тут name
                         // (app_name_and_args) и path это буквально одна и та
                         // же строка, в отличие от wifi_driver/init.conf-сервисов.
+                        g_spawn_grant_secret = false; // строго после Mint, см. комментарий у флага
                         if (new_pid > 0) {
                             strncpy(pcbs[new_pid].path, app_name_and_args, 63);
                             pcbs[new_pid].path[63] = '\0';
+                            // Шаг 1 модели доступа: ребёнок НАСЛЕДУЕТ политику
+                            // родителя. Без этого ограничение обходилось бы
+                            // одной командой `exec`: порождённый процесс
+                            // оказался бы без записи, то есть без ограничений
+                            // вообще. Шире родителя права не становятся
+                            // никогда — слово копируется как есть.
+                            if (g_fs_policy_page != nullptr && sender_pid > 0 && sender_pid < FS_POLICY_MAX_PIDS
+                                && new_pid < FS_POLICY_MAX_PIDS) {
+                                g_fs_policy_page[new_pid] = g_fs_policy_page[sender_pid];
+                            }
                         }
                         // issuse.txt п.3 — арена приобреталась ДО spawn_process()
                         // (см. выше), g_current_arena нужно погасить в любом
@@ -7148,6 +7731,7 @@ int main(int argc, char *argv[]) {
                         seL4_TCB_UnbindNotification(pcbs[target_pid].tcb);
                     }
                         pcbs[target_pid].active = false;
+                        fs_policy_clear(target_pid);
                         // issuse.txt п.3 (тот же баг, что чинили для SYS_EXIT, см.
                         // комментарий там же): удалять только 3 конкретные капы
                         // (badged_ep/tcb/vspace) БЕЗ полного цикла по cap_tracker
@@ -7222,6 +7806,12 @@ int main(int argc, char *argv[]) {
                     for (int i = 1; i < 256; i++) {
                         if (pcbs[i].active && pcbs[i].waiting_for == sender_pid) {
                             pcbs[i].waiting_for = 0;
+                            if (pcbs[i].reply_cap == 0) { // см. такую же проверку в generic_recover_process()
+                                uart_puts("[ROOT] ВНИМАНИЕ: канал ответа ожидающего pid=");
+                                uart_putdec(i);
+                                uart_puts(" потерян — разбудить его нечем.\n");
+                                continue;
+                            }
                             seL4_SetMR(0, 0);
                             seL4_Send(pcbs[i].reply_cap, seL4_MessageInfo_new(0, 0, 0, 1));
                             seL4_CNode_Delete(root_cnode, pcbs[i].reply_cap, seL4_WordBits);
@@ -7260,6 +7850,7 @@ int main(int argc, char *argv[]) {
                         seL4_TCB_UnbindNotification(pcbs[sender_pid].tcb);
                     }
                     pcbs[sender_pid].active = false;
+                    fs_policy_clear((int)sender_pid);
 
                     // НАЙДЕНО НА ЖИВОМ ЖЕЛЕЗЕ (см. ROADMAP.md/issuse.txt —
                     // "KERNEL PANIC: Out of CSlots during process allocation!"
@@ -7385,6 +7976,21 @@ int main(int argc, char *argv[]) {
                         // тот же гейт "ровно один раз, когда FAT32 уже
                         // смонтирован" (см. load_auto_restart_config()).
                         load_auto_restart_config(blk_ep);
+                        // Шаг 2 модели доступа: правила доступа обязаны быть
+                        // опубликованы ДО первого приглашения шелла — иначе
+                        // между загрузкой и перечитыванием существовало бы
+                        // окно, в котором ограниченный пользователь не
+                        // ограничен ничем.
+                        {
+                            int acl_n = fs_policy_reload_acl(blk_ep);
+                            if (acl_n > 0) {
+                                uart_puts("[ROOT] /etc/acl: правил загружено ");
+                                uart_putdec(acl_n);
+                                uart_puts("\n");
+                            } else if (acl_n == 0) {
+                                uart_puts("[ROOT] /etc/acl нет или он пуст — правил доступа нет, ограничения не действуют.\n");
+                            }
+                        }
                     }
 
                     // Отпускаем shell, ждавший на SYS_WAIT_ALL_DRIVERS_READY — ОТДЕЛЬНЫМ
@@ -7586,6 +8192,298 @@ int main(int argc, char *argv[]) {
             // годится: формат меняется при любой правке вывода, а тест
             // обязан давать один и тот же ответ каждый раз. Только
             // чтение, ничего не меняет — admin-гейта нет, как и у `ps`.
+            // Шаг 1 модели доступа (см. h/fs_policy.h). Политику меняет
+            // ТОЛЬКО root, потому что страница отдана драйверам лишь для
+            // чтения, а владеет таблицей процессов он.
+            // Шаг 1/2 модели доступа (см. h/fs_policy.h). Политику меняет
+            // ТОЛЬКО root: страница отдана драйверам лишь для чтения, а
+            // таблицей процессов владеет он.
+            case SYS_SET_FS_POLICY: {
+                // КТО ВПРАВЕ. Процесс, который САМ ограничен политикой и не
+                // привилегирован, менять её не может — иначе ограничение
+                // снималось бы одним вызовом. Пока политики ни на кого не
+                // назначено, вправе любой: это и есть путь первоначальной
+                // настройки.
+                bool caller_privileged = true;
+                if (g_fs_policy_page != nullptr && sender_pid > 0 && sender_pid < FS_POLICY_MAX_PIDS) {
+                    seL4_Word cw = g_fs_policy_page[sender_pid];
+                    if (cw & FS_POLICY_VALID) caller_privileged = (cw & FS_POLICY_PRIVILEGED) != 0;
+                }
+                seL4_Word target   = seL4_GetMR(1);
+                seL4_Word new_word = seL4_GetMR(2);
+                // MR3 — предел на процесс в БАЙТАХ (шаг 4), 0 = без предела.
+                // Здесь же, а не отдельным вызовом: "поставить процесс под
+                // модель" и "сколько ему места" — одно решение, и делать
+                // его двумя вызовами значит иметь окно, в котором процесс
+                // уже под моделью, а предела ещё нет.
+                seL4_Word quota = (seL4_MessageInfo_get_length(recv_info) >= 4) ? seL4_GetMR(3) : 0;
+                if (g_fs_policy_page == nullptr) {
+                    seL4_SetMR(0, (seL4_Word)-2);
+                } else if (!caller_privileged) {
+                    uart_puts("[ROOT] отказ SYS_SET_FS_POLICY: звонящий сам ограничен политикой\n");
+                    seL4_SetMR(0, (seL4_Word)-1);
+                } else if (target == 0 || target >= FS_POLICY_MAX_PIDS) {
+                    seL4_SetMR(0, (seL4_Word)-2);
+                } else {
+                    // Право на секретные поддеревья выдаёт ТОЛЬКО root при
+                    // запуске процесса, и назначение политики его не
+                    // касается — сохраняем. Иначе любой `access under`
+                    // молча отбирал бы (или, хуже, при наборе слова вручную
+                    // выдавал) это право.
+                    seL4_Word keep = g_fs_policy_page[target] & FS_POLICY_SECRET_GRANTED;
+                    g_fs_policy_page[target] = (new_word & ~FS_POLICY_SECRET_GRANTED) | keep;
+                    if (g_fs_quota_page != nullptr) {
+                        volatile uint64_t *q = fs_quota_slot(g_fs_quota_page, target);
+                        if (q) *q = (quota == 0) ? FS_QUOTA_UNLIMITED : (uint64_t)quota;
+                    }
+                    seL4_SetMR(0, 0);
+                }
+                seL4_Reply(seL4_MessageInfo_new(0, 0, 0, 1));
+                break;
+            }
+
+            case SYS_GET_FS_POLICY: {
+                seL4_Word target = seL4_GetMR(1);
+                seL4_Word w = 0;
+                if (g_fs_policy_page != nullptr && target > 0 && target < FS_POLICY_MAX_PIDS) {
+                    w = g_fs_policy_page[target];
+                }
+                seL4_Word quota_left = FS_QUOTA_UNLIMITED;
+                if (g_fs_quota_page != nullptr) {
+                    volatile uint64_t *q = fs_quota_slot(g_fs_quota_page, target);
+                    if (q) quota_left = *q;
+                }
+                seL4_SetMR(0, w);
+                seL4_SetMR(1, (g_fs_policy_page != nullptr) ? 1u : 0u);
+                seL4_SetMR(2, quota_left);
+                seL4_Reply(seL4_MessageInfo_new(0, 0, 0, 3));
+                break;
+            }
+
+            // Шаг 2: перечитать /etc/users + /etc/acl и опубликовать правила.
+            case SYS_RELOAD_ACL: {
+                bool caller_privileged = true;
+                if (g_fs_policy_page != nullptr && sender_pid > 0 && sender_pid < FS_POLICY_MAX_PIDS) {
+                    seL4_Word cw = g_fs_policy_page[sender_pid];
+                    if (cw & FS_POLICY_VALID) caller_privileged = (cw & FS_POLICY_PRIVILEGED) != 0;
+                }
+                if (!caller_privileged) {
+                    seL4_SetMR(0, (seL4_Word)-1);
+                } else {
+                    int n = fs_policy_reload_acl(blk_ep);
+                    seL4_SetMR(0, (seL4_Word)n);
+                }
+                seL4_Reply(seL4_MessageInfo_new(0, 0, 0, 1));
+                break;
+            }
+
+            // Шаг 2: одно правило мимо файла — для правил на ПРОЦЕСС (pid
+            // живёт меньше файла, см. комментарий у SYS_SET_FS_RULE).
+            case SYS_SET_FS_RULE: {
+                bool caller_privileged = true;
+                if (g_fs_policy_page != nullptr && sender_pid > 0 && sender_pid < FS_POLICY_MAX_PIDS) {
+                    seL4_Word cw = g_fs_policy_page[sender_pid];
+                    if (cw & FS_POLICY_VALID) caller_privileged = (cw & FS_POLICY_PRIVILEGED) != 0;
+                }
+                seL4_Word kind   = seL4_GetMR(1);
+                seL4_Word id     = seL4_GetMR(2);
+                seL4_Word rights = seL4_GetMR(3);
+                seL4_Word has_prefix = seL4_GetMR(4);
+                if (g_fs_policy_page == nullptr) {
+                    seL4_SetMR(0, (seL4_Word)-2);
+                } else if (!caller_privileged) {
+                    uart_puts("[ROOT] отказ SYS_SET_FS_RULE: звонящий сам ограничен политикой\n");
+                    seL4_SetMR(0, (seL4_Word)-1);
+                } else if (id >= 256 || (kind != FS_SUBJ_NONE && kind != FS_SUBJ_USER && kind != FS_SUBJ_PID)) {
+                    seL4_SetMR(0, (seL4_Word)-2);
+                } else if (kind == FS_SUBJ_NONE) {
+                    // Убрать ВСЕ правила субъекта: и как пользователя, и как
+                    // процесса — вызывающий сказал "этого субъекта больше нет".
+                    fs_policy_drop_rules_of(FS_SUBJ_USER, (uint8_t)id);
+                    fs_policy_drop_rules_of(FS_SUBJ_PID,  (uint8_t)id);
+                    seL4_SetMR(0, 0);
+                } else {
+                    int pidx = FS_POLICY_PREFIX_NONE;
+                    if (has_prefix) {
+                        // Наше отображение общей страницы КЭШИРУЕМО, клиент
+                        // писал в некэшируемое — без сброса прочли бы своё
+                        // старое. Ровно на этом погорел шаг 1 (см. situation.txt).
+                        flush_rootserver_shm_pages(0, 1);
+                        const char *src = (const char *)rootserver_shm_base;
+                        if (src[0] == '\0') {
+                            uart_puts("[ROOT] отказ SYS_SET_FS_RULE: заявлен путь, а строка пустая\n");
+                            seL4_SetMR(0, (seL4_Word)-2);
+                            seL4_Reply(seL4_MessageInfo_new(0, 0, 0, 1));
+                            break;
+                        }
+                        pidx = (src[0] == '/' && src[1] == '\0') ? FS_POLICY_PREFIX_NONE
+                                                                 : fs_policy_prefix_slot(src);
+                        if (pidx < 0) {
+                            seL4_SetMR(0, (seL4_Word)-3);
+                            seL4_Reply(seL4_MessageInfo_new(0, 0, 0, 1));
+                            break;
+                        }
+                    }
+                    int rc = fs_policy_add_rule((uint8_t)kind, (uint8_t)id, pidx, (uint8_t)rights);
+                    seL4_SetMR(0, (seL4_Word)rc);
+                }
+                seL4_Reply(seL4_MessageInfo_new(0, 0, 0, 1));
+                break;
+            }
+
+            // --- ШАГ 3: пользователи. Пароли живут только здесь ---
+            case SYS_USER_LIST: {
+                char *out = (char *)rootserver_shm_base;
+                int n = 0, count = 0;
+                for (int i = 0; i < FS_USERS_MAX; i++) {
+                    if (!g_fs_users[i].used) continue;
+                    count++;
+                    for (const char *q = g_fs_users[i].name; *q && n < 900; q++) out[n++] = *q;
+                    out[n++] = ' ';
+                    n += fs_fmt_dec(out + n, (uint64_t)g_fs_users[i].level);
+                    if (!g_fs_users[i].has_secret) {
+                        const char *mark = " (без пароля — вход закрыт)";
+                        for (const char *q = mark; *q && n < 1000; q++) out[n++] = *q;
+                    }
+                    out[n++] = '\n';
+                }
+                out[n] = '\0';
+                flush_rootserver_shm_pages(0, 1); // клиент читает некэшируемо
+                seL4_SetMR(0, (seL4_Word)count);
+                seL4_Reply(seL4_MessageInfo_new(0, 0, 0, 1));
+                break;
+            }
+
+            case SYS_USER_ADD: {
+                bool caller_privileged = true;
+                if (g_fs_policy_page != nullptr && sender_pid > 0 && sender_pid < FS_POLICY_MAX_PIDS) {
+                    seL4_Word cw = g_fs_policy_page[sender_pid];
+                    if (cw & FS_POLICY_VALID) caller_privileged = (cw & FS_POLICY_PRIVILEGED) != 0;
+                }
+                seL4_Word level    = seL4_GetMR(1);
+                seL4_Word name_len = seL4_GetMR(2);
+                seL4_Word pass_len = seL4_GetMR(3);
+                if (name_len == 0 || name_len > 23 || pass_len == 0 || pass_len > 64 || level > 3) {
+                    seL4_SetMR(0, (seL4_Word)-2);
+                } else if (!caller_privileged) {
+                    uart_puts("[ROOT] отказ SYS_USER_ADD: звонящий не привилегирован\n");
+                    seL4_SetMR(0, (seL4_Word)-1);
+                } else {
+                    char name[24]; uint8_t pass[64];
+                    for (seL4_Word i = 0; i < name_len; i++) name[i] = (char)seL4_GetMR(4 + i);
+                    name[name_len] = '\0';
+                    for (seL4_Word i = 0; i < pass_len; i++) pass[i] = (uint8_t)seL4_GetMR(4 + name_len + i);
+                    if (fs_users_find(name) >= 0) {
+                        seL4_SetMR(0, (seL4_Word)-3);
+                    } else {
+                        int slot = -1;
+                        uint8_t max_uid = 0;
+                        for (int i = 0; i < FS_USERS_MAX; i++) {
+                            if (g_fs_users[i].used) { if (g_fs_users[i].uid > max_uid) max_uid = g_fs_users[i].uid; }
+                            else if (slot < 0) slot = i;
+                        }
+                        if (slot < 0) {
+                            seL4_SetMR(0, (seL4_Word)-4);
+                        } else {
+                            // Первый пользователь всегда номер 0: это root, и
+                            // пустая страница политики (user=0) означает
+                            // именно его — так "ещё никого нет" и "это root"
+                            // не расходятся.
+                            uint8_t uid = 0;
+                            bool any = false;
+                            for (int i = 0; i < FS_USERS_MAX; i++) if (g_fs_users[i].used) any = true;
+                            if (any) uid = (uint8_t)(max_uid + 1);
+                            strncpy(g_fs_users[slot].name, name, sizeof(g_fs_users[slot].name) - 1);
+                            g_fs_users[slot].name[sizeof(g_fs_users[slot].name) - 1] = '\0';
+                            g_fs_users[slot].uid   = uid;
+                            g_fs_users[slot].level = (uint8_t)level;
+                            g_fs_users[slot].iters = FS_PBKDF2_ITERS;
+                            fs_make_salt(g_fs_users[slot].salt);
+                            pbkdf2_hmac_sha1(pass, (uint32_t)pass_len,
+                                             g_fs_users[slot].salt, FS_SALT_LEN,
+                                             FS_PBKDF2_ITERS, g_fs_users[slot].hash, FS_HASH_LEN);
+                            g_fs_users[slot].has_secret = true;
+                            g_fs_users[slot].used = true;
+                            // Пароль в своей памяти не держим дольше нужного.
+                            for (seL4_Word i = 0; i < pass_len; i++) pass[i] = 0;
+                            if (!fs_users_write_file(blk_ep)) {
+                                g_fs_users[slot].used = false;
+                                seL4_SetMR(0, (seL4_Word)-5);
+                            } else {
+                                uart_puts("[ROOT] создан пользователь: "); uart_puts(name);
+                                uart_puts(", номер "); uart_putdec(uid);
+                                uart_puts(", уровень "); uart_putdec(level); uart_puts("\n");
+                                seL4_SetMR(0, (seL4_Word)uid);
+                            }
+                        }
+                    }
+                }
+                seL4_Reply(seL4_MessageInfo_new(0, 0, 0, 1));
+                break;
+            }
+
+            case SYS_USER_SWITCH: {
+                seL4_Word name_len = seL4_GetMR(1);
+                seL4_Word pass_len = seL4_GetMR(2);
+                seL4_Word rc = (seL4_Word)-1, level = 0, uid = 0;
+                if (name_len > 0 && name_len <= 23 && pass_len <= 64) {
+                    char name[24]; uint8_t pass[64];
+                    for (seL4_Word i = 0; i < name_len; i++) name[i] = (char)seL4_GetMR(3 + i);
+                    name[name_len] = '\0';
+                    for (seL4_Word i = 0; i < pass_len; i++) pass[i] = (uint8_t)seL4_GetMR(3 + name_len + i);
+                    int ui = fs_users_find(name);
+                    if (ui < 0) {
+                        rc = (seL4_Word)-1;
+                    } else if (!g_fs_users[ui].has_secret) {
+                        rc = (seL4_Word)-3;
+                    } else {
+                        uint8_t got[FS_HASH_LEN];
+                        pbkdf2_hmac_sha1(pass, (uint32_t)pass_len, g_fs_users[ui].salt, FS_SALT_LEN,
+                                         g_fs_users[ui].iters ? g_fs_users[ui].iters : FS_PBKDF2_ITERS,
+                                         got, FS_HASH_LEN);
+                        // Сравнение за ПОСТОЯННОЕ время: ранний выход по
+                        // первому несовпавшему байту — это измеримая утечка
+                        // (сколько байт совпало), а стоит она тут ноль.
+                        uint8_t diff = 0;
+                        for (int i = 0; i < FS_HASH_LEN; i++) diff |= (uint8_t)(got[i] ^ g_fs_users[ui].hash[i]);
+                        for (int i = 0; i < FS_HASH_LEN; i++) got[i] = 0;
+                        if (diff != 0) {
+                            uart_puts("[ROOT] неверный пароль при входе под: "); uart_puts(name); uart_puts("\n");
+                            rc = (seL4_Word)-2;
+                        } else if (g_fs_policy_page == nullptr || sender_pid == 0 || sender_pid >= FS_POLICY_MAX_PIDS) {
+                            rc = (seL4_Word)-4;
+                        } else {
+                            level = g_fs_users[ui].level;
+                            uid   = g_fs_users[ui].uid;
+                            // Уровень 3 — полные полномочия: привилегия
+                            // (резерв места и право менять политику). Ниже —
+                            // нет, и это главное свойство входа под обычным
+                            // пользователем: он не может сам себя повысить.
+                            seL4_Word keep_secret = g_fs_policy_page[sender_pid] & FS_POLICY_SECRET_GRANTED;
+                            g_fs_policy_page[sender_pid] =
+                                fs_policy_make_word(level >= 3, (int)uid, (int)level) | keep_secret;
+                            // Шаг 4: предел на процесс — у уровня 1, как в
+                            // постановке. Выше уровней предела нет: там
+                            // ограничение смысловое (поддерево и права), а
+                            // не по объёму.
+                            if (g_fs_quota_page != nullptr) {
+                                volatile uint64_t *q = fs_quota_slot(g_fs_quota_page, sender_pid);
+                                if (q) *q = (level == 1) ? FS_QUOTA_LEVEL1_BYTES : FS_QUOTA_UNLIMITED;
+                            }
+                            uart_puts("[ROOT] вход выполнен: "); uart_puts(name);
+                            uart_puts(", процесс "); uart_putdec(sender_pid); uart_puts("\n");
+                            rc = 0;
+                        }
+                    }
+                    for (seL4_Word i = 0; i < pass_len; i++) pass[i] = 0;
+                }
+                seL4_SetMR(0, rc);
+                seL4_SetMR(1, level);
+                seL4_SetMR(2, uid);
+                seL4_Reply(seL4_MessageInfo_new(0, 0, 0, 3));
+                break;
+            }
+
             case SYS_PROC_INFO: {
                 char info_name[32] = {0};
                 uint64_t* info_name_ptr = (uint64_t*)info_name;
@@ -7955,7 +8853,17 @@ int main(int argc, char *argv[]) {
 
                 seL4_SetMR(0, 113); // SYS_WRITE_FILE (blk_driver.cpp)
                 seL4_SetMR(1, data_len);
-                seL4_Call(blk_ep, seL4_MessageInfo_new(0, 0, 0, 2));
+                // Шаг 1 модели доступа: прокси идёт к драйверу НАШЕЙ капой,
+                // значит драйвер увидит бейдж 0 и сам клиента не проверит.
+                // Передаём, от чьего имени идём (см. fs_policy_subject).
+                // Субъект — в MR3, а НЕ в MR2: у команды 119 MR2 уже занят
+                // признаком "область загрузчика" (см. read_file_raw_from_disk
+                // и обработчик 119 в драйверах). Общий регистр на две разные
+                // вещи — латентная ловушка: загрузчик root'а выглядел бы для
+                // калитки как клиент pid 1, и политика, назначенная когда-то
+                // на pid 1, молча ограничила бы саму загрузку образов.
+                seL4_SetMR(3, (seL4_Word)pid);
+                seL4_Call(blk_ep, seL4_MessageInfo_new(0, 0, 0, 4));
                 seL4_Word status = seL4_GetMR(0);
 
                 seL4_SetMR(0, status);
@@ -7985,7 +8893,9 @@ int main(int argc, char *argv[]) {
 
                 seL4_SetMR(0, 119); // SYS_READ_FILE (blk_driver.cpp)
                 seL4_SetMR(1, offset);
-                seL4_Call(blk_ep, seL4_MessageInfo_new(0, 0, 0, 2));
+                seL4_SetMR(2, 0);              // НЕ область загрузчика: это обычный клиентский путь
+                seL4_SetMR(3, (seL4_Word)pid); // субъект — в MR3, см. комментарий у записи
+                seL4_Call(blk_ep, seL4_MessageInfo_new(0, 0, 0, 4));
                 seL4_Word status = seL4_GetMR(0);
                 int32_t bytes_read = (int32_t)seL4_GetMR(1);
                 if (status != 0 || bytes_read < 0) bytes_read = 0;

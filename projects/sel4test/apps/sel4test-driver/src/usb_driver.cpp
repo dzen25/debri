@@ -8,6 +8,7 @@
 #include <sel4/sel4.h>
 #include "h/common.h"
 #include "h/driver_state.h"
+#include "h/fs_policy.h" // шаг 1 модели доступа: та же калитка прав, что у blk_driver
 #include "h/platform.h"
 #include "h/exfat.h"
 #include <stdint.h>
@@ -39,6 +40,23 @@ static seL4_CPtr g_usb_liveness_ntfn = 0;
 // --- Обвязка (тот же паттерн, что blk_driver.cpp/net_driver.cpp) ---
 
 static ExfatStream g_usb_stream = {}; // потоковая запись, см. h/exfat.h
+// НА КАКОМ ТОМЕ и КЕМ открыт поток (аудит 2026-11-12).
+// В самом ExfatStream лежат только номера кластеров — ссылки на файловую
+// систему, которой они принадлежат, в нём нет. У blk_driver том один, и
+// этого хватало. Здесь томов до USB_MAX_DEVICES, а команды записи и
+// закрытия (123/124) брали файловую систему из пути ТЕКУЩЕГО вызова: путь
+// на другой том — и данные потока ложились на чужой накопитель по номерам
+// кластеров первого, а закрытие освобождало в ЧУЖОМ битмапе хвост резерва,
+// то есть кластеры, занятые чужими файлами. Тот же поток переживал и
+// снятие тома, и `driver usb_driver restart`: признак active не сбрасывал
+// никто, поэтому после возврата накопителя все открытия отвечали "уже
+// открыт" до перезагрузки, а запись шла бы по номерам кластеров от
+// прежнего монтирования.
+// Индекс — в g_usb_devices[]; сбрасывается в unmount_usb_storage() вместе
+// с томом. Владелец — бейдж клиентской капы (PID): писать в поток и
+// закрывать его может только тот, кто открыл.
+static int       g_usb_stream_idx = -1;
+static seL4_Word g_usb_stream_owner = 0;
 
 static void my_memcpy(void *dest, const void *src, int n) {
     // Копируем по 8 байт там, где ОБА адреса выровнены.
@@ -310,6 +328,23 @@ constexpr uint32_t TRB_TYPE_DISABLE_SLOT_CMD    = 10;
 constexpr uint32_t TRB_TYPE_ADDRESS_DEVICE_CMD  = 11;
 constexpr uint32_t TRB_TYPE_CONFIGURE_ENDPOINT_CMD = 12; // Milestone 4
 constexpr uint32_t TRB_TYPE_EVALUATE_CONTEXT_CMD  = 13; // обновление EP0 MaxPacketSize у Full Speed, см. ep0_update_max_packet()
+// ТАЙМАУТ ОЖИДАНИЯ BULK-ПЕРЕДАЧИ. Был зашит числом 1000 мс в четырёх
+// местах, и это оказалось корнем отказов записи, пойманных 2026-11-12:
+// накопитель Netac в корневом порту на дописывании 256 КБ изредка не
+// успевает за секунду (внутренняя сборка мусора флеш-памяти — штатное
+// поведение, а не неисправность), драйвер объявляет таймаут, останавливает
+// эндпоинт, и дальше сессия Bulk-Only уже рассинхронизирована: следующие
+// попытки получают Context State Error (код 0x13), а повтор после
+// Mass Storage Reset не помогает. В прогоне на запись отказ ловился на
+// каждом втором-третьем прогоне по 100 дописываний.
+// Почему 5 секунд, а не 30 как в Linux: ждать можно сколько угодно без
+// риска для живучести — wait_transfer_completion() на каждом витке двигает
+// счётчик прогресса, и сторож такой драйвер мёртвым не считает. Но чем
+// дольше предел, тем позже мы заметим ДЕЙСТВИТЕЛЬНО вставшую шину (это
+// отдельный открытый отказ, стопор PCIe), поэтому берём запас впятеро, а
+// не втридцатеро.
+constexpr uint32_t USB_BULK_TIMEOUT_MS = 5000;
+
 constexpr uint32_t TRB_TYPE_STOP_ENDPOINT_CMD   = 15; // xHCI 6.4.3.6 — обязателен перед Set TR Dequeue, если эндпоинт НЕ Halted
 constexpr uint32_t TRB_TYPE_RESET_ENDPOINT_CMD  = 14; // Фаза 8 (df) — восстановление bulk-эндпоинта после ошибки, xHCI 6.4.3.9
 constexpr uint32_t TRB_TYPE_SET_TR_DEQUEUE_CMD  = 16; // xHCI 6.4.3.10, идёт СРАЗУ после Reset Endpoint
@@ -516,6 +551,9 @@ struct UsbDeviceSlot {
     // реально используется. bPwrOn2PwrGood — в единицах по 2мс (см. USB
     // 2.0 spec 11.23.2.1), понадобится в B2 (сколько ждать после
     // включения питания порта хаба перед опросом статуса).
+    // Ограничение диапазона bNbrPorts, см. место разбора Hub Descriptor:
+    // поле однобайтное и приходит от устройства, а циклы по портам ведутся
+    // в uint8_t — значение 255 заворачивало счётчик и делало цикл вечным.
     uint8_t hub_num_ports = 0;
     uint8_t hub_pwr_on_to_pwr_good = 0;
     // Milestone B2 (доп.) — wHubCharacteristics биты 5-6 (см. USB 2.0
@@ -732,13 +770,37 @@ static inline volatile uint8_t*  bounce_vaddr(int idx)      { return (volatile u
 // Device Context — по одной странице на xHCI Slot ID (не на "наш" idx —
 // хабы в Фазе B тоже получают Slot ID из того же пространства), см.
 // USB_MAX_SLOTS_ENABLED/platform.h.
-static inline seL4_Word devctx_paddr_for(uint8_t slot_id) { return g_devctx_paddr_base + (seL4_Word)slot_id * 4096; }
+//
+// ИНДЕКС СТРАНИЦЫ = Slot ID - 1, А НЕ Slot ID (аудит 2026-11-12).
+// Контроллер выдаёт Slot ID из диапазона 1..MaxSlotsEn (xHCI 4.3.2, ноль
+// не выдаётся никогда), а MaxSlotsEn мы ставим в USB_MAX_SLOTS_ENABLED
+// (step3_setup_rings). Страниц под Device Context root выделяет ровно
+// USB_MAX_SLOTS_ENABLED, с номерами 0..N-1 (main.cpp, devctx_frame[]).
+// Прежняя формула "база + slot_id * 4096" поэтому не использовала
+// страницу 0 вовсе, а Slot ID = N отправляла на страницу N — то есть ЗА
+// выделенный массив. Следом за ним root выделяет страницу Input Context
+// (и по виртуальным адресам она же: PLAT_XHCI_INPUTCTX_VADDR =
+// PLAT_XHCI_DEVCTX_VADDR + N страниц), так что восьмому одновременно
+// подключённому устройству контроллер получал в DCBAA адрес нашего
+// транзитного Input Context и писал свой выходной контекст поверх того,
+// из чего мы собираем КАЖДУЮ следующую команду, а мы затирали его контекст
+// при сборке команды любому другому устройству. До восьми слотов дело
+// доходит на обычном железе: встроенный хаб платы, внешний хаб (у него
+// два слота — SuperSpeed и High Speed ипостаси) и пять устройств.
+// Slot ID вне диапазона сюда не попадает (step6_enable_slot его
+// отвергает); на случай нулевого slot_id от диагностического вызова по
+// уже снятому устройству индекс прижимается к нулю, чтобы чтение
+// осталось внутри своих страниц.
+static inline uint32_t devctx_page_index(uint8_t slot_id) {
+    return (slot_id >= 1 && slot_id <= USB_MAX_SLOTS_ENABLED) ? (uint32_t)slot_id - 1u : 0u;
+}
+static inline seL4_Word devctx_paddr_for(uint8_t slot_id) { return g_devctx_paddr_base + (seL4_Word)devctx_page_index(slot_id) * 4096; }
 // Milestone B3 (Фаза 15, диагностика) — раньше vaddr-аксессор для Device
 // Context был признан ненужным (software её не пишет, только paddr для
 // dcbaa()) — понадобился ЖИВОЙ READBACK: после Configure Endpoint для
 // хаба нужно убедиться, что контроллер РЕАЛЬНО записал туда Hub-бит/
 // Number of Ports, а не гадать по одному коду завершения команды.
-static inline volatile uint32_t* devctx_vaddr_for(uint8_t slot_id) { return (volatile uint32_t*)(PLAT_XHCI_DEVCTX_VADDR + (uintptr_t)slot_id * 4096); }
+static inline volatile uint32_t* devctx_vaddr_for(uint8_t slot_id) { return (volatile uint32_t*)(PLAT_XHCI_DEVCTX_VADDR + (uintptr_t)devctx_page_index(slot_id) * 4096); }
 
 constexpr int CMDRING_TRB_COUNT = 4096 / 16; // 256
 constexpr int EVTRING_TRB_COUNT = 4096 / 16; // 256
@@ -942,6 +1004,36 @@ static void update_erdp() {
     uint64_t addr = to_dev_addr(g_evtring_paddr + (uint64_t)g_evt_dequeue_idx * 16);
     reg64_write_split(g_rt_base, XHCI_RT_IR0 + XHCI_IR_ERDP, addr | ERDP_EHB);
 }
+// issuse.txt №76 — ПОЧЕМУ ERDP ТЕПЕРЬ ПИШЕТСЯ ПАЧКОЙ, А НЕ НА КАЖДОЕ
+// СОБЫТИЕ. update_erdp() — это запись в MMIO контроллера ЧЕРЕЗ PCIe, а
+// seL4 отображает память устройств как Device-nGnRnE (vspace.c: attr_index
+// = DEVICE_nGnRnE), то есть запись НЕ подтверждается заранее: инструкция
+// store не завершается, пока транзакция не дойдёт до устройства. Если шина
+// встала, ядро процессора залипает на этой самой инструкции и перестаёт
+// отвечать на широковещательные операции обслуживания TLB. После этого
+// ЛЮБОЕ переключение контекста на другом ядре упирается в `dsb` внутри
+// setVMRoot и тоже встаёт — замерзает вся система (разбор и улики:
+// issuse.txt №76, cpu0 пойман именно на этом `dsb`).
+// Сам стопор шины — аппаратное поведение VL805, кодом его не вылечить.
+// Но можно резко сократить ЧИСЛО обращений к шине на единицу работы, а
+// значит и число шансов залипнуть: раньше на каждое снятое событие шла
+// отдельная запись ERDP, то есть под нагрузкой на запись — на каждое
+// завершение передачи.
+// Почему пачками можно: ERDP сообщает контроллеру, докуда мы дочитали
+// кольцо; спецификация не требует делать это после каждого TRB (так же
+// поступает и эталонный драйвер Linux). Порог 32 при кольце на 256 записей
+// держит представление контроллера в пределах одной восьмой кольца —
+// запас на переполнение остаётся восьмикратный.
+// Страж, а не "запись после цикла": внутри циклов разбора есть ранние
+// return (найденное событие), и на успешном пути подтверждение
+// потерялось бы.
+constexpr int ERDP_BATCH_EVENTS = 32;
+struct ErdpBatch {
+    int pending = 0;
+    void consumed() { if (++pending >= ERDP_BATCH_EVENTS) { update_erdp(); pending = 0; } }
+    ~ErdpBatch() { if (pending > 0) update_erdp(); }
+};
+
 
 // Адрес — взведённая "слушающая" TRB асинхронного Interrupt-эндпоинта
 // (хаб, клавиатура)? Их Transfer Event забирает ТОЛЬКО poll_hub_interrupts(),
@@ -1000,8 +1092,9 @@ static bool wait_command_completion(seL4_CPtr console_ep, uint64_t cmd_trb_paddr
     uint32_t last_other_status = 0, last_other_control = 0;
     while (read_cntvct() < deadline) {
         Trb ev;
+        ErdpBatch erdp_batch;
         while (dequeue_event_trb(ev)) {
-            update_erdp();
+            erdp_batch.consumed(); // issuse.txt №76: пачкой, не на каждое событие
             uint32_t type = (ev.control & TRB_TYPE_MASK) >> TRB_TYPE_SHIFT;
             if (type == TRB_TYPE_COMMAND_COMPLETION_EVENT && ev.parameter == cmd_trb_paddr) {
                 completion_code = (uint8_t)(ev.status >> 24);
@@ -1157,8 +1250,9 @@ static bool wait_transfer_completion(seL4_CPtr console_ep, uint64_t trb_dev_addr
     uint32_t last_other_status = 0, last_other_control = 0;
     while (read_cntvct() < deadline) {
         Trb ev;
+        ErdpBatch erdp_batch;
         while (dequeue_event_trb(ev)) {
-            update_erdp();
+            erdp_batch.consumed(); // issuse.txt №76: пачкой, не на каждое событие
             uint32_t type = (ev.control & TRB_TYPE_MASK) >> TRB_TYPE_SHIFT;
             if (type == TRB_TYPE_TRANSFER_EVENT && ev.parameter == trb_dev_addr) {
                 completion_code = (uint8_t)(ev.status >> 24);
@@ -1247,8 +1341,9 @@ static bool try_check_transfer_complete(uint64_t trb_dev_addr, uint8_t &completi
     bool found = false;
     Trb ev;
     int drained = 0;
+    ErdpBatch erdp_batch;
     while (dequeue_event_trb(ev)) {
-        update_erdp();
+        erdp_batch.consumed(); // issuse.txt №76: пачкой, не на каждое событие
         uint32_t type = (ev.control & TRB_TYPE_MASK) >> TRB_TYPE_SHIFT;
         if (type == TRB_TYPE_TRANSFER_EVENT && ev.parameter == trb_dev_addr) {
             completion_code = (uint8_t)(ev.status >> 24);
@@ -1403,8 +1498,9 @@ static bool async_ctrl_tick(AsyncCtrl &x) {
     }
     Trb ev;
     int drained = 0;
+    ErdpBatch erdp_batch;
     while (dequeue_event_trb(ev)) {
-        update_erdp();
+        erdp_batch.consumed(); // issuse.txt №76: пачкой, не на каждое событие
         uint32_t type = (ev.control & TRB_TYPE_MASK) >> TRB_TYPE_SHIFT;
         if (type == TRB_TYPE_PORT_STATUS_CHANGE_EVENT) note_port_status_change(ev);
         if (type != TRB_TYPE_TRANSFER_EVENT) continue;
@@ -1831,6 +1927,7 @@ static void print_all_ports_ccs(seL4_CPtr console_ep, uint32_t max_ports) {
 }
 
 // Шаг 6: Enable Slot Command.
+static bool step_disable_slot(seL4_CPtr console_ep, uint8_t slot_id); // определена сразу ниже, нужна для отказа от слота вне диапазона
 static bool step6_enable_slot(seL4_CPtr console_ep, uint8_t &slot_id) {
     if (LOG_USB) sys_puts(console_ep, "[USB] Шаг 6: команда Enable Slot.\n");
     uint64_t cmd_paddr = enqueue_command_trb(0, 0, trb_type(TRB_TYPE_ENABLE_SLOT_CMD));
@@ -1841,6 +1938,17 @@ static bool step6_enable_slot(seL4_CPtr console_ep, uint8_t &slot_id) {
     }
     if (completion_code != 1) { // 1 = Success (см. xHCI Таблица 6.90)
         sys_puthex32(console_ep, "[USB] ОШИБКА: Enable Slot завершился с кодом ", completion_code);
+        return false;
+    }
+    // Slot ID дальше служит ИНДЕКСОМ: в DCBAA и в массив страниц Device
+    // Context (devctx_page_index). Число пришло от контроллера, и принимать
+    // его на веру нельзя: за пределами 1..USB_MAX_SLOTS_ENABLED под него
+    // нет страницы. Такой слот сразу возвращаем контроллеру, а вызывающий
+    // видит обычный отказ перечисления.
+    if (slot_id == 0 || slot_id > USB_MAX_SLOTS_ENABLED) {
+        sys_puthex32(console_ep, "[USB] ОШИБКА: Enable Slot выдал Slot ID вне диапазона 1..MaxSlotsEn, получен = ", slot_id);
+        if (slot_id != 0) step_disable_slot(console_ep, slot_id);
+        slot_id = 0;
         return false;
     }
     if (LOG_USB) sys_puthex32(console_ep, "[USB]   Slot ID получен: ", slot_id);
@@ -2842,7 +2950,26 @@ static void step_hub_enumerate(seL4_CPtr console_ep, int idx, uint8_t slot_id) {
         sys_puts(console_ep, "[USB] ОШИБКА (хаб): Hub Descriptor короче ожидаемых 7 байт.\n");
         return;
     }
-    dev.hub_num_ports = buf[2];
+    // ОГРАНИЧЕНИЕ ДИАПАЗОНА ОБЯЗАТЕЛЬНО, И ВОТ ПОЧЕМУ. bNbrPorts — один
+    // байт, целиком подконтрольный устройству. Все три цикла по портам
+    // этого хаба написаны как `for (uint8_t hp = 1; hp <= hub_num_ports;
+    // hp++)`, и при значении РОВНО 255 инкремент uint8_t заворачивается в
+    // 0, условие 0 <= 255 остаётся истинным — цикл становится вечным, а
+    // usb_driver занят навсегда. Сторож такой клин НЕ поймает: тело цикла
+    // двигает счётчик прогресса через wait_ms(), а ветка таймаута живости
+    // в root'е сознательно уступает недавнему прогрессу ("занят, а не
+    // завис"). То есть неисправный или враждебный хаб вешал бы драйвер
+    // без единого сообщения.
+    // Предел 15 — столько downstream-портов максимум у реального хаба
+    // (физические хабы бывают на 4-7). Если встретится больше, это видно
+    // в журнале, а не тихо.
+    if (buf[2] > USB_HUB_MAX_PORTS) {
+        sys_puthex32(console_ep, "[USB] ВНИМАНИЕ (хаб): дескриптор заявляет портов = ", buf[2]);
+        sys_puthex32(console_ep, "[USB]   это больше поддерживаемого максимума, ограничиваю до ", USB_HUB_MAX_PORTS);
+        dev.hub_num_ports = USB_HUB_MAX_PORTS;
+    } else {
+        dev.hub_num_ports = buf[2];
+    }
     dev.hub_pwr_on_to_pwr_good = buf[5];
     // wHubCharacteristics (offset 3-4, LE) — биты 5-6 = TT Think Time
     // (00=8 FS bit times .. 11=32), нужно детям этого хаба (Milestone B3).
@@ -4225,8 +4352,9 @@ static void poll_hub_interrupts(seL4_CPtr console_ep) {
     if (any_target) {
         Trb ev;
         int drained = 0;
+        ErdpBatch erdp_batch;
         while (dequeue_event_trb(ev)) {
-            update_erdp();
+            erdp_batch.consumed(); // issuse.txt №76: пачкой, не на каждое событие
             uint32_t type = (ev.control & TRB_TYPE_MASK) >> TRB_TYPE_SHIFT;
             if (type == TRB_TYPE_PORT_STATUS_CHANGE_EVENT) note_port_status_change(ev);
             if (type != TRB_TYPE_TRANSFER_EVENT) continue;
@@ -4985,8 +5113,8 @@ static bool bulk_wait_td(seL4_CPtr console_ep, uint8_t slot_id, TrbRing &ring, u
                           uint32_t stream_id, uint32_t pieces, uint16_t mps, bool defer_recovery) {
     uint8_t cc = 0;
     uint32_t residual = 0;
-    if (!uas_wait_trb(console_ep, trb_addr, 1000, cc, residual)) {
-        sys_puts(console_ep, "[USB] ОШИБКА: bulk-передача не завершилась за 1с.\n");
+    if (!uas_wait_trb(console_ep, trb_addr, USB_BULK_TIMEOUT_MS, cc, residual)) {
+        sys_puts(console_ep, "[USB] ОШИБКА: bulk-передача не уложилась в таймаут.\n");
         sys_puthex32(console_ep, "[USB]   звеньев в цепочке TRB / MaxPacketSize = ", (pieces << 16) | mps);
         dump_event_ring_tail(console_ep, trb_addr);
         if (!defer_recovery) recover_bulk_endpoint(console_ep, slot_id, dci, ring, stream_id);
@@ -5022,8 +5150,8 @@ static bool bulk_transfer(seL4_CPtr console_ep, uint8_t slot_id, TrbRing &ring, 
 
     uint8_t cc = 0;
     uint32_t residual = 0;
-    if (!wait_transfer_completion(console_ep, trb_addr, 1000, cc, residual)) {
-        sys_puts(console_ep, "[USB] ОШИБКА: bulk-передача не завершилась за 1с.\n");
+    if (!wait_transfer_completion(console_ep, trb_addr, USB_BULK_TIMEOUT_MS, cc, residual)) {
+        sys_puts(console_ep, "[USB] ОШИБКА: bulk-передача не уложилась в таймаут.\n");
         // Число звеньев решает судьбу версии про TD Size: у одиночного TRB
         // это поле обязано быть нулём в любом случае, и тогда оно ни при чём.
         sys_puthex32(console_ep, "[USB]   звеньев в цепочке TRB / MaxPacketSize = ",
@@ -5079,8 +5207,9 @@ static bool uas_poll_trb(uint64_t trb_addr, uint8_t &cc, uint32_t &res) {
     bool found = false;
     Trb ev;
     int drained = 0;
+    ErdpBatch erdp_batch;
     while (dequeue_event_trb(ev)) {
-        update_erdp();
+        erdp_batch.consumed(); // issuse.txt №76: пачкой, не на каждое событие
         uint32_t type = (ev.control & TRB_TYPE_MASK) >> TRB_TYPE_SHIFT;
         if (type == TRB_TYPE_TRANSFER_EVENT) {
             if (!found && ev.parameter == trb_addr) {
@@ -5205,7 +5334,7 @@ static bool uas_scsi_command(seL4_CPtr console_ep, int idx, uint8_t slot_id, con
     ring_endpoint_doorbell(slot_id, dev.uas_cmd_dci);
     uint8_t cc = 0; uint32_t residual = 0;
     cc = 0xFFu; residual = 0xFFFFFFFFu; // 0xFF = события не было вовсе (иначе печатался бы код прошлой фазы)
-    if (!uas_wait_trb(console_ep, cmd_trb, 1000, cc, residual) || (cc != 1 && cc != 13)) {
+    if (!uas_wait_trb(console_ep, cmd_trb, USB_BULK_TIMEOUT_MS, cc, residual) || (cc != 1 && cc != 13)) {
         sys_puthex32(console_ep, "[USB] ОШИБКА UAS: Command IU не ушёл, код завершения ", cc);
         uas_dump_ep_states(console_ep, idx, slot_id);
         uas_recover_all_pipes(console_ep, idx, slot_id);
@@ -5232,7 +5361,7 @@ static bool uas_scsi_command(seL4_CPtr console_ep, int idx, uint8_t slot_id, con
     int sense_buf = 0; // куда придёт ИТОГОВЫЙ Sense IU
     if (data_len > 0 && !dev.uas_use_streams) {
         cc = 0xFFu; residual = 0xFFFFFFFFu; // 0xFF = события не было вовсе (иначе печатался бы код прошлой фазы)
-        if (!uas_wait_trb(console_ep, stat_trb, 1000, cc, residual) || (cc != 1 && cc != 13)) {
+        if (!uas_wait_trb(console_ep, stat_trb, USB_BULK_TIMEOUT_MS, cc, residual) || (cc != 1 && cc != 13)) {
             sys_puthex32(console_ep, "[USB] ОШИБКА UAS: не дождался Ready IU, код завершения ", cc);
             // Сколько байт устройство всё-таки успело отдать (запрошено
             // UAS_SENSE_IU_STRIDE) и первые байты буфера — даже частичный
@@ -5701,9 +5830,11 @@ static uint32_t g_cbw_tag = 1; // инкрементируется на кажд
 // контроллера, но не знает о протоколе BOT самого устройства. Best-effort:
 // вызывается уже на заведомо ошибочном пути (Phase Error), поэтому если
 // сам reset тоже не удастся — хуже не станет, просто честно логируем.
-static void bot_reset_recovery(seL4_CPtr console_ep, int idx, uint8_t slot_id) {
+static void bot_reset_recovery(seL4_CPtr console_ep, int idx, uint8_t slot_id, const char *reason) {
     UsbDeviceSlot &dev = g_usb_devices[idx];
-    sys_puts(console_ep, "[USB]   CSW Phase Error — выполняю Bulk-Only Mass Storage Reset.\n");
+    sys_puts(console_ep, "[USB]   ");
+    sys_puts(console_ep, reason);
+    sys_puts(console_ep, " — выполняю Bulk-Only Mass Storage Reset.\n");
     if (!ep0_control_no_data(console_ep, dev.ep0_ring, slot_id, 0x21, 0xFF, 0, dev.bulk_eps.interface_num)) {
         sys_puts(console_ep, "[USB]   ОШИБКА: Bulk-Only Mass Storage Reset не удался.\n");
     }
@@ -5720,7 +5851,7 @@ static void bot_reset_recovery(seL4_CPtr console_ep, int idx, uint8_t slot_id) {
 // НЕ CBW/CSW — у тех направление фиксировано спекой BOT) -> CSW (13 байт,
 // bulk IN). CBW/CSW в ОДНОЙ странице (см. PLAT_XHCI_CBW_CSW_VADDR) —
 // CBW на offset 0, CSW на offset 64.
-static bool scsi_command(seL4_CPtr console_ep, int idx, uint8_t slot_id, const uint8_t *cdb, uint8_t cdb_len,
+static bool scsi_command_once(seL4_CPtr console_ep, int idx, uint8_t slot_id, const uint8_t *cdb, uint8_t cdb_len,
                           bool data_dir_in, uint64_t data_paddr, uint32_t data_len,
                           uint32_t &actual_data_len, uint8_t &csw_status) {
     // UAS — тот же SCSI поверх другого транспорта: вся вышележащая
@@ -5805,10 +5936,51 @@ static bool scsi_command(seL4_CPtr console_ep, int idx, uint8_t slot_id, const u
     // Транспорт этого вызова формально успешен (CSW честно получен) —
     // csw_status=2 возвращается вызывающему как есть (уже трактуется им
     // как ошибка), reset — побочный эффект для БУДУЩИХ команд.
-    if (csw_status == 2) bot_reset_recovery(console_ep, idx, slot_id);
+    if (csw_status == 2) bot_reset_recovery(console_ep, idx, slot_id, "CSW Phase Error");
     g_scsi_us_csw += scsi_us_since(t_phase); // фаза 3 завершена
     g_scsi_cmds++;
     return true;
+}
+
+// ОДИН ПОВТОР ПОСЛЕ ОТКАЗА ТРАНСПОРТА. Найдено на железе 2026-11-12:
+// первая запись на накопитель после загрузки один раз отказала на
+// Data-стадии (xHCI completion code 0x13 — Context State Error), драйвер
+// успешно восстановил эндпоинт (Stop Endpoint вернул код 1), но команда
+// всё равно вернула клиенту ошибку, и тест записи упал на первой же
+// итерации. Повторить ту же команду немедленно нельзя: по спецификации
+// Bulk-Only устройство после сбоя фазы ждёт остаток данных, и свежий CBW
+// рассинхронизировал бы протокол. Штатный способ ресинхронизации уже
+// есть — bot_reset_recovery() (Mass Storage Reset + Clear Feature(HALT)
+// на обоих bulk-эндпоинтах), он применялся только к CSW Phase Error.
+// Теперь он же применяется к отказу ЛЮБОЙ фазы, и после него команда
+// повторяется РОВНО ОДИН РАЗ.
+//
+// Почему это безопасно: scsi_command_once() возвращает false ТОЛЬКО при
+// отказе транспорта (CBW/данные/CSW не прошли, сигнатура или tag не те).
+// Законные ошибки SCSI приходят вызывающему через csw_status и сюда не
+// попадают — значит повтор не маскирует отказ носителя. Команды чтения и
+// записи адресуются фиксированным LBA, поэтому повтор целой команды
+// идемпотентен.
+//
+// Почему повтор ровно один и с громкой строкой: одиночный сбой шины
+// лечится, а систематический остаётся виден в журнале и не превращается
+// в бесконечные попытки.
+static bool scsi_command(seL4_CPtr console_ep, int idx, uint8_t slot_id, const uint8_t *cdb, uint8_t cdb_len,
+                          bool data_dir_in, uint64_t data_paddr, uint32_t data_len,
+                          uint32_t &actual_data_len, uint8_t &csw_status) {
+    if (scsi_command_once(console_ep, idx, slot_id, cdb, cdb_len, data_dir_in,
+                          data_paddr, data_len, actual_data_len, csw_status)) {
+        return true;
+    }
+    sys_puts(console_ep, "[USB] Отказ транспорта SCSI — восстанавливаю устройство и повторяю команду ОДИН раз.\n");
+    bot_reset_recovery(console_ep, idx, slot_id, "отказ фазы обмена");
+    actual_data_len = 0;
+    csw_status = 0;
+    bool ok = scsi_command_once(console_ep, idx, slot_id, cdb, cdb_len, data_dir_in,
+                                data_paddr, data_len, actual_data_len, csw_status);
+    sys_puts(console_ep, ok ? "[USB]   повтор удался — команда прошла со второй попытки.\n"
+                            : "[USB]   повтор НЕ удался — отдаю ошибку вызывающему.\n");
+    return ok;
 }
 
 // Шаг 12 — первая настоящая BOT/SCSI-транзакция: INQUIRY (6-байтный CDB,
@@ -5848,6 +6020,81 @@ static bool step12_inquiry(seL4_CPtr console_ep, int idx, uint8_t slot_id) {
     return true;
 }
 
+// === REQUEST SENSE И РАЗБОР ПРИЧИНЫ ОТКАЗА (issuse.txt №76) ===============
+// ЗАЧЕМ. До 2026-11-20 этой команды в драйвере не было ВООБЩЕ, и ненулевой
+// CSW status означал просто "команда не удалась" — "устройство занято и
+// доходит до готовности" было неотличимо от "устройство сломалось". Из-за
+// этого TEST UNIT READY ждал готовности одну секунду (5 попыток по 200 мс) и
+// дальше либо сдавался, либо мы сразу начинали валить на устройство запись.
+// Это и объясняет парность сбросов, замеченную в прогонах: после сброса
+// платы накопитель доделывает прерванную внутреннюю работу (сборку мусора
+// флеш-памяти), а мы через секунду считаем его готовым и грузим на полную.
+// ЭТАЛОН делает иначе: sd_spinup_disk() в Linux крутит TEST UNIT READY, на
+// отказ посылает REQUEST SENSE и, увидев "Not Ready — становится готов",
+// продолжает ждать ДЕСЯТКИ СЕКУНД, а не одну.
+// Формат фиксированного sense (SPC, 18 байт): байт 2, младшие 4 бита —
+// sense key; байт 12 — ASC; байт 13 — ASCQ.
+constexpr uint8_t SCSI_SK_NOT_READY      = 0x02;
+constexpr uint8_t SCSI_SK_UNIT_ATTENTION = 0x06;
+constexpr uint8_t SCSI_ASC_BECOMING_READY = 0x04; // с ASCQ 0x01 — "в процессе перехода в готовность"
+constexpr uint8_t SCSI_ASC_RESET_OCCURRED = 0x29; // "power on, reset or bus device reset occurred"
+
+struct ScsiSense { uint8_t key, asc, ascq; bool valid; };
+
+// Запрашивает причину отказа предыдущей команды. Сама может не удаться —
+// тогда valid=false, и вызывающий обязан трактовать это как "причина
+// неизвестна", а не как "всё хорошо".
+static ScsiSense scsi_request_sense(seL4_CPtr console_ep, int idx, uint8_t slot_id) {
+    ScsiSense out; out.key = 0; out.asc = 0; out.ascq = 0; out.valid = false;
+    uint8_t cdb[16] = {0};
+    cdb[0] = 0x03; // REQUEST SENSE
+    cdb[4] = 18;   // Allocation Length — фиксированный формат
+    volatile uint8_t *data = bounce_vaddr(idx);
+    for (int i = 0; i < 18; i++) data[i] = 0;
+    uint32_t got = 0;
+    uint8_t csw = 0xFFu;
+    if (!scsi_command_once(console_ep, idx, slot_id, cdb, 6, /*data_dir_in=*/true,
+                           g_usb_devices[idx].bounce_paddr, 18, got, csw)) return out;
+    if (csw != 0 || got < 14) return out;
+    out.key  = (uint8_t)(data[2] & 0x0Fu);
+    out.asc  = data[12];
+    out.ascq = data[13];
+    out.valid = true;
+    return out;
+}
+
+// Стоит ли повторить команду, или отказ окончательный. Повторяем ровно два
+// случая, оба — штатная занятость устройства, а не поломка:
+//   * NOT READY + "становится готов" — доделывает внутреннюю работу;
+//   * UNIT ATTENTION — состояние сброшено (после нашего же сброса шины или
+//     Bulk-Only Reset устройство ОБЯЗАНО так ответить на первую команду;
+//     эталон такие повторяет, а мы раньше принимали за отказ).
+static bool scsi_sense_is_transient(const ScsiSense &s) {
+    if (!s.valid) return false;
+    if (s.key == SCSI_SK_UNIT_ATTENTION) return true;
+    if (s.key == SCSI_SK_NOT_READY && s.asc == SCSI_ASC_BECOMING_READY) return true;
+    if (s.key == SCSI_SK_NOT_READY && s.asc == SCSI_ASC_RESET_OCCURRED) return true;
+    return false;
+}
+
+static void scsi_sense_report(seL4_CPtr console_ep, const char *what, const ScsiSense &s) {
+    if (!s.valid) {
+        sys_puts(console_ep, "[USB]   причина отказа неизвестна: REQUEST SENSE сам не удался.\n");
+        return;
+    }
+    sys_puthex32(console_ep, "[USB]   sense key/ASC/ASCQ = ",
+                 ((uint32_t)s.key << 16) | ((uint32_t)s.asc << 8) | s.ascq);
+    if (s.key == SCSI_SK_NOT_READY && s.asc == SCSI_ASC_BECOMING_READY) {
+        sys_puts(console_ep, "[USB]   устройство ЗАНЯТО и доходит до готовности — это не поломка, ждём.\n");
+    } else if (s.key == SCSI_SK_UNIT_ATTENTION) {
+        sys_puts(console_ep, "[USB]   UNIT ATTENTION: состояние устройства сброшено, команду надо повторить.\n");
+    } else {
+        sys_puts(console_ep, "[USB]   отказ окончательный, см. ключ выше (");
+        sys_puts(console_ep, what);
+        sys_puts(console_ep, ").\n");
+    }
+}
+
 // Шаг 13 (Milestone 6, закрытие Фазы 14, см. ROADMAP.md/план) — SCSI TEST
 // UNIT READY (6-байтный CDB, opcode 0x00, без данных). Не все устройства
 // готовы сразу после SET_CONFIGURATION — опрашиваем с ограниченным (не
@@ -5857,23 +6104,52 @@ static bool step13_test_unit_ready(seL4_CPtr console_ep, int idx, uint8_t slot_i
     uint8_t cdb[16] = {0};
     cdb[0] = 0x00; // TEST UNIT READY
 
-    for (int attempt = 1; attempt <= 5; attempt++) {
+    // ОКНО ОЖИДАНИЯ — ДЕСЯТКИ СЕКУНД, А НЕ ОДНА (issuse.txt №76). Было 5
+    // попыток по 200 мс, то есть секунда, и причину отказа мы прочитать не
+    // могли. Теперь спрашиваем REQUEST SENSE: пока устройство отвечает
+    // "занят, доходю до готовности" или "состояние сброшено", ждём до
+    // USB_TUR_READY_WINDOW_MS; любой ДРУГОЙ ключ — отказ окончательный, и
+    // ждать его бессмысленно, выходим сразу.
+    // Так же устроен эталон (sd_spinup_disk в Linux), и именно этого нам не
+    // хватало: после сброса платы накопитель доделывает прерванную сборку
+    // мусора, а мы через секунду начинали грузить его записью — отсюда
+    // парность сбросов в прогонах.
+    constexpr uint32_t USB_TUR_READY_WINDOW_MS = 30000;
+    constexpr uint32_t USB_TUR_POLL_MS = 200;
+    uint64_t give_up_at = read_cntvct() + (uint64_t)USB_TUR_READY_WINDOW_MS * g_cntfrq / 1000;
+    uint32_t attempt = 0;
+    bool reported_wait = false;
+    while (true) {
+        attempt++;
         uint32_t actual = 0;
         uint8_t csw_status = 0xFFu;
         if (!scsi_command(console_ep, idx, slot_id, cdb, 6, /*data_dir_in=*/true, 0, 0, actual, csw_status)) {
             sys_puts(console_ep, "[USB] ОШИБКА: TEST UNIT READY — сбой транспорта (см. лог выше).\n");
             return false;
         }
-        if (LOG_USB) sys_puthex32(console_ep, "[USB]   попытка, CSW status = ", csw_status);
         if (csw_status == 0) {
-            if (LOG_USB) sys_puts(console_ep, "[USB]   Устройство готово.\n");
+            if (attempt > 1) sys_puthex32(console_ep, "[USB]   устройство готово, попыток понадобилось ", attempt);
+            else if (LOG_USB) sys_puts(console_ep, "[USB]   Устройство готово.\n");
             return true;
         }
-        uint64_t deadline = read_cntvct() + (uint64_t)200 * g_cntfrq / 1000;
+        ScsiSense sn = scsi_request_sense(console_ep, idx, slot_id);
+        if (!scsi_sense_is_transient(sn)) {
+            sys_puts(console_ep, "[USB] ОШИБКА: TEST UNIT READY — устройство не готово, и причина НЕ временная.\n");
+            scsi_sense_report(console_ep, "TEST UNIT READY", sn);
+            return false;
+        }
+        if (!reported_wait) {
+            reported_wait = true;
+            sys_puts(console_ep, "[USB]   устройство ещё не готово по ВРЕМЕННОЙ причине — ждём, это не отказ.\n");
+            scsi_sense_report(console_ep, "TEST UNIT READY", sn);
+        }
+        if (read_cntvct() >= give_up_at) {
+            sys_puthex32(console_ep, "[USB] ОШИБКА: устройство не стало готовым за отведённое окно, мс = ", USB_TUR_READY_WINDOW_MS);
+            return false;
+        }
+        uint64_t deadline = read_cntvct() + (uint64_t)USB_TUR_POLL_MS * g_cntfrq / 1000;
         while (read_cntvct() < deadline) { driver_state_progress(); seL4_Yield(); }
     }
-    sys_puts(console_ep, "[USB] ОШИБКА: устройство не стало готовым за 5 попыток.\n");
-    return false;
 }
 
 // Milestone 7 монтировала exFAT только для чтения; Milestone 10 включает
@@ -6012,6 +6288,7 @@ static bool hardware_usb_rw_generic_read_inner(int idx, uint32_t sector, uint32_
     // поедет через bounce и обязан в него влезть — потолки разошлись, см.
     // USB_BOUNCE_SECTORS.
     if (!shm_paddr_for(buffer, (uint64_t)count * 512u) && max_chunk > USB_BOUNCE_SECTORS) max_chunk = USB_BOUNCE_SECTORS;
+    int rd_retries = 0; // issuse.txt №76 — повторы ПО ВРЕМЕННОЙ причине
     for (uint32_t done = 0; done < count; ) {
         uint32_t n = count - done;
         if (n > max_chunk) n = max_chunk;
@@ -6031,7 +6308,21 @@ static bool hardware_usb_rw_generic_read_inner(int idx, uint32_t sector, uint32_
                            n * 512u, actual, csw_status)) {
             return false;
         }
-        if (csw_status != 0) return false;
+        // issuse.txt №76 — симметрично записи: ненулевой CSW это ещё не
+        // поломка. UNIT ATTENTION после сброса и "становится готов" у
+        // занятого устройства — временные причины, их эталон повторяет.
+        if (csw_status != 0) {
+            ScsiSense sn = scsi_request_sense(g_console_ep, idx, dev.slot_id);
+            if (scsi_sense_is_transient(sn) && rd_retries < 3) {
+                rd_retries++;
+                sys_puthex32(g_console_ep, "[USB] чтение: временный отказ, повторяю кусок, попытка ", rd_retries);
+                scsi_sense_report(g_console_ep, "READ(10)", sn);
+                continue; // тот же кусок, done не двигаем
+            }
+            sys_puts(g_console_ep, "[USB] ОШИБКА: чтение отвергнуто устройством.\n");
+            scsi_sense_report(g_console_ep, "READ(10)", sn);
+            return false;
+        }
         // issuse.txt №11: короткий пакет означал бы, что хвост
         // bounce-буфера — не свежие данные, а мусор прошлого вызова.
         if (actual != n * 512u) return false;
@@ -6083,6 +6374,7 @@ static bool hardware_usb_rw_generic_write_inner(int idx, uint32_t sector, uint32
     // USB_BOUNCE_SECTORS.
     if (!shm_paddr_for(buffer, (uint64_t)count * 512u) && max_chunk > USB_BOUNCE_SECTORS) max_chunk = USB_BOUNCE_SECTORS;
     bool ok = true;
+    int rw_retries = 0; // issuse.txt №76 — повторы ПО ВРЕМЕННОЙ причине, см. ниже
     for (uint32_t done = 0; done < count && ok; ) {
         uint32_t n = count - done;
         if (n > max_chunk) n = max_chunk;
@@ -6104,9 +6396,28 @@ static bool hardware_usb_rw_generic_write_inner(int idx, uint32_t sector, uint32
                            n * 512u, actual, csw_status)) {
             return false;
         }
+        // issuse.txt №76 — ВРЕМЕННЫЙ отказ отличаем от окончательного.
+        // Ненулевой CSW это ещё не поломка: после сброса шины или Bulk-Only
+        // Reset устройство ОБЯЗАНО ответить UNIT ATTENTION на первую команду,
+        // а занятое внутренней работой — "становится готов". Раньше и то и
+        // другое было для нас просто отказом записи. Эталон такие повторяет
+        // (SCSI-слой Linux даёт команде несколько попыток), и мы теперь тоже:
+        // до трёх попыток на кусок, и только по ВРЕМЕННОЙ причине.
+        if (csw_status != 0) {
+            ScsiSense sn = scsi_request_sense(g_console_ep, idx, dev.slot_id);
+            if (scsi_sense_is_transient(sn) && rw_retries < 3) {
+                rw_retries++;
+                sys_puthex32(g_console_ep, "[USB] запись: временный отказ, повторяю кусок, попытка ", rw_retries);
+                scsi_sense_report(g_console_ep, "WRITE(10)", sn);
+                continue; // тот же кусок, done не двигаем
+            }
+            sys_puts(g_console_ep, "[USB] ОШИБКА: запись отвергнута устройством.\n");
+            scsi_sense_report(g_console_ep, "WRITE(10)", sn);
+            return false;
+        }
         // issuse.txt №11: симметрично чтению — приняли меньше запрошенного,
         // значит запись не полноценная, даже если статус формально 0.
-        ok = (csw_status == 0 && actual == n * 512u);
+        ok = (actual == n * 512u);
         done += n;
     }
     // issuse.txt №66 — "занят, но жив" для watchdog'а, см. комментарий у
@@ -6173,8 +6484,24 @@ static bool find_gpt_exfat_partition(seL4_CPtr console_ep, int idx) {
     for (int i = 0; i < 8; i++) part_entry_lba |= ((uint64_t)hdr[72 + i]) << (8 * i);
     uint32_t num_entries = (uint32_t)hdr[80] | ((uint32_t)hdr[81] << 8) | ((uint32_t)hdr[82] << 16) | ((uint32_t)hdr[83] << 24);
     uint32_t entry_size  = (uint32_t)hdr[84] | ((uint32_t)hdr[85] << 8) | ((uint32_t)hdr[86] << 16) | ((uint32_t)hdr[87] << 24);
-    if (entry_size == 0 || entry_size > 512) {
+    // Нижняя граница — 128, а не "не ноль" (аудит 2026-11-12). Ниже из
+    // каждой записи читаются байты 0..15 (тип) и 32..39 (начальный LBA),
+    // то есть запись обязана быть не короче 40 байт. При заявленном
+    // размере 32 в четыре сектора помещается 64 записи, тип последней
+    // (смещение 2016) ещё лежит в entry_buf, а её LBA читался бы со
+    // смещения 2048 — уже ЗА буфером, из соседних статических данных
+    // драйвера, и эти четыре байта тут же уходили бы устройству номером
+    // сектора в READ(10). Размер приходит с диска, то есть от того, кто
+    // вставил накопитель. По UEFI (5.3.2) допустимы только 128 * 2^n.
+    if (entry_size < 128 || entry_size > 512) {
         sys_puts(console_ep, "[USB]   ПРЕДУПРЕЖДЕНИЕ: GPT SizeOfPartitionEntry подозрительный — пропускаю.\n");
+        return false;
+    }
+    // Номера секторов у нас 32-битные (READ(10)), а в GPT — 64-битные.
+    // Усечённый адрес таблицы разделов указал бы на произвольное место
+    // диска, и оно было бы разобрано как таблица.
+    if (part_entry_lba > 0xFFFFFFFFull - 4ull) {
+        sys_puts(console_ep, "[USB]   ПРЕДУПРЕЖДЕНИЕ: таблица разделов GPT лежит за пределом 32-битного LBA — пропускаю.\n");
         return false;
     }
     // Ограничиваемся первыми 4 секторами таблицы разделов (при типичном
@@ -6195,6 +6522,9 @@ static bool find_gpt_exfat_partition(seL4_CPtr console_ep, int idx) {
         if (gpt_type_is_basic_data(entry)) {
             uint64_t start_lba = 0;
             for (int b = 0; b < 8; b++) start_lba |= ((uint64_t)entry[32 + b]) << (8 * b);
+            // Раздел за пределом 32-битного LBA нам недоступен (см. выше);
+            // усечение смонтировало бы совсем другое место диска.
+            if (start_lba > 0xFFFFFFFFull) continue;
             g_usb_devices[idx].partition_start_sector = (uint32_t)start_lba;
             if (LOG_USB) sys_puthex32(console_ep, "[USB]   GPT: найден раздел Microsoft Basic Data, start LBA = ", (uint32_t)start_lba);
             return true;
@@ -6470,7 +6800,20 @@ static int resolve_device_by_path(char *path) {
         if (!match) continue;
         const char *remainder = path + end;
         if (remainder[0] == '\0') { path[0] = '/'; path[1] = '\0'; }
-        else { int j = 0; while (remainder[j] != '\0') { path[j] = remainder[j]; j++; } path[j] = '\0'; }
+        else {
+            // Та же граница, что у разбора имени тома выше (issuse.txt
+            // №17), — там её поставили, а здесь, на сдвиге остатка, нет:
+            // цикл шёл до нулевого байта без предела. path — это сама
+            // страница 0 общей памяти, которую пишет клиент; строка без
+            // терминатора увела бы чтение и ЗАПИСЬ за конец пути, в
+            // TX-область сети на той же странице (смещение 0x280) и
+            // дальше за страницу. Остаток, не уместившийся в предел, —
+            // это не путь: честный отказ маршрутизации.
+            int j = 0;
+            while (remainder[j] != '\0' && end + j < 511) { path[j] = remainder[j]; j++; }
+            if (remainder[j] != '\0') return -1;
+            path[j] = '\0';
+        }
         return i;
     }
     return -1;
@@ -6815,6 +7158,18 @@ static void unmount_usb_storage(seL4_CPtr console_ep, int idx, bool hardware_ali
     // учёт — run_bring_up() сразу следом делает настоящий HCRST и
     // честную переинициализацию колец.
     if (hardware_alive && dev.slot_id != 0) step_disable_slot(console_ep, dev.slot_id);
+    // Поток записи, открытый на этом томе, уходит вместе с томом (см.
+    // g_usb_stream_idx). Дописывать его некуда: номера кластеров в нём — от
+    // файловой системы, которой больше нет. Файл при этом не теряется:
+    // запись каталога с момента открытия несёт длину всего резерва (см.
+    // exfat_stream_open), так что `rm` вернёт место целиком. Молча не
+    // делаем: хвост последней записи мог не дойти до носителя.
+    if (g_usb_stream.active && g_usb_stream_idx == idx) {
+        g_usb_stream.active = false;
+        g_usb_stream_idx = -1;
+        g_usb_stream_owner = 0;
+        sys_puts(console_ep, "[USB] ВНИМАНИЕ: том снят при открытом потоке записи — поток закрыт принудительно.\n");
+    }
     dev.storage_mounted = false;
     dev.found.found = false;
     dev.bulk_eps.found = false;
@@ -7324,6 +7679,75 @@ static void poll_ports_for_hotplug(seL4_CPtr console_ep) {
 // ниже) — так root может забрать эту капу из нашего CNode и ответить
 // клиенту сам, если usb_driver умрёт/зависнет посреди обработки (см.
 // generic_recover_process() в main.cpp).
+// Шаг 1 модели доступа — те же буферы, что у blk_driver (сама логика общая,
+// h/fs_policy.h). Проверенная копия пути обязательна: общая страница одна на
+// всех клиентов, и переписать её может любой.
+static volatile seL4_Word *g_fs_policy = nullptr;
+static char g_fs_path[256];
+static char g_fs_path2[256];
+static seL4_Word g_fs_stream_owner = 0;
+// Субъект ТЕКУЩЕЙ команды. Нужен не только калитке: длинный листинг
+// (`ls -l`) считает права на каждую запись для того же субъекта, а он
+// вычисляется один раз в калитке — держать второе вычисление рядом значит
+// однажды их разъехаться.
+static seL4_Word g_fs_subject = 0;
+// Шаг 5: была ли у ТЕКУЩЕЙ команды капа на секретные поддеревья. Нужна и
+// калитке, и листингу (он прячет секретные записи), а вычисляется один
+// раз — держать второе вычисление рядом значит однажды их разъехать.
+static bool g_fs_has_secret = false;
+
+// Код отказа для путей ЗАПИСИ: причину знает exfat (флаги взводятся в
+// точке выделения), а назвать её обязан ответ клиенту — иначе человек
+// видит "не удалось записать" и ищет заполненный диск.
+// Флаги НЕ сбрасываем: их печатает начало следующей итерации главного
+// цикла, и эта печать остаётся на месте.
+static inline seL4_Word fs_write_fail_code() {
+    if (g_exfat_log_quota_hit)   return (seL4_Word)VFS_ERR_QUOTA;
+    if (g_exfat_log_reserve_hit) return (seL4_Word)VFS_ERR_RESERVE;
+    return (seL4_Word)-1;
+}
+// Шаг 4: страница учёта предела на процесс (на ЗАПИСЬ, в отличие от
+// политики — см. h/fs_policy.h, почему страниц две).
+static volatile uint64_t *g_fs_quota = nullptr;
+
+// Шаг 2 модели доступа: права на КАЖДУЮ запись листинга для того, кто
+// спрашивает. Полный путь собираем здесь же: правило выбирается по
+// префиксу, значит одно имя файла без каталога ничего не решает.
+struct FsListCtx {
+    volatile seL4_Word* page;
+    seL4_Word           subject;
+    const char*         dir;        // листаемый каталог (уже проверенная копия пути)
+    bool                has_secret; // есть ли у звонящего капа на секретные поддеревья
+};
+// Возвращает false, если запись показывать нельзя вовсе (шаг 5).
+static bool fs_list_rights_cb(void* ctx_v, const char* name, bool is_dir, char out[4]) {
+    (void)is_dir;
+    FsListCtx* ctx = (FsListCtx*)ctx_v;
+    char full[320];
+    int n = 0;
+    for (const char* p = ctx->dir; *p && n < 250; p++) full[n++] = *p;
+    if (n > 0 && full[n-1] != '/' && n < 250) full[n++] = '/';
+    for (const char* p = name; *p && n < 318; p++) full[n++] = *p;
+    full[n] = '\0';
+    // ШАГ 5 ПЕРВЫМ: секретное не показываем никому без капы — ни в
+    // правах, ни даже именем. Это проверка пути, а не субъекта, поэтому
+    // она выше любых разговоров о политике и привилегиях.
+    if (!ctx->has_secret && fs_path_is_secret(ctx->page, full)) return false;
+
+    seL4_Word w = fs_policy_word(ctx->page, ctx->subject);
+    if ((w & FS_POLICY_VALID) == 0) {
+        // Процесс не под моделью — ему можно всё, и честнее показать "rwx",
+        // чем прочерки.
+        out[0]='r'; out[1]='w'; out[2]='x'; out[3]='\0';
+        return true;
+    }
+    seL4_Word user = (w >> FS_POLICY_SHIFT_USER) & 0xFF;
+    uint8_t rights = 0;
+    if (!fs_policy_rights_for(ctx->page, ctx->subject, user, full, &rights)) rights = 0;
+    fs_rights_print(rights, out);
+    return true;
+}
+
 static inline void usb_vfs_reply(seL4_MessageInfo_t info) {
     seL4_Send(VFS_PENDING_REPLY_SLOT, info);
     seL4_CNode_Delete(SELF_CNODE_SLOT, VFS_PENDING_REPLY_SLOT, 8);
@@ -7403,6 +7827,10 @@ int main(int argc, char *argv[]) {
     // видеть, иначе может счесть безопасным суспендить его посреди
     // инициализации железа.
     driver_state_init(PLAT_DRIVER_STATE_USB_VADDR, 6, ipc->msg[BOOT_DRIVER_STATE_PRESENT]);
+    if (ipc->msg[BOOT_FS_POLICY_PRESENT]) {
+        g_fs_policy = (volatile seL4_Word *)PLAT_FS_POLICY_USB_VADDR; // только чтение, см. main.cpp
+        g_fs_quota  = (volatile uint64_t *)PLAT_FS_QUOTA_USB_VADDR; // шаг 4: учёт предела, НА ЗАПИСЬ
+    }
     seL4_CPtr console_ep = ipc->msg[BOOT_CONSOLE_EP];
     g_console_ep = console_ep; // Milestone 7 — hardware_usb_read/write берут его отсюда (сигнатура block_read_fn фиксирована)
     // Источником клавиатурного ввода консоли usb_driver назначает ROOT
@@ -7493,7 +7921,7 @@ int main(int argc, char *argv[]) {
     // монотонно растёт, поэтому ПОСЛЕДНИЙ idx/slot — заведомо наихудший
     // (не ниже остальных) случай, проверять остальные избыточно.
     UsbDeviceSlot &worst = g_usb_devices[USB_MAX_DEVICES - 1];
-    seL4_Word worst_devctx = devctx_paddr_for((uint8_t)(USB_MAX_SLOTS_ENABLED - 1));
+    seL4_Word worst_devctx = devctx_paddr_for((uint8_t)USB_MAX_SLOTS_ENABLED); // последний Slot ID = последняя страница, см. devctx_page_index
     if (LOG_USB) sys_puthex64(console_ep, "[USB]   DIAG bounce_paddr(idx=последний)         = ", worst.bounce_paddr);
     if (LOG_USB) sys_puthex64(console_ep, "[USB]   DIAG cbw_csw_paddr(idx=последний)        = ", worst.cbw_csw_paddr);
     if (LOG_USB) sys_puthex64(console_ep, "[USB]   DIAG bulkin_trring_paddr(idx=последний)  = ", worst.bulkin_trring_paddr);
@@ -7521,6 +7949,12 @@ int main(int argc, char *argv[]) {
     // ждал бы (если бы USB вообще входил в driver_ready[], чего нет — но
     // сама SYS_DRIVER_READY нужна, чтобы usb_driver появился в логе и
     // g_usb_driver_ready выставился, см. main.cpp).
+    // МЕТКА СБОРКИ. Нужна не для красоты: образ приходит на плату двумя
+    // путями (с SD-карты и заливкой в ОЗУ по JTAG), и 2026-11-12 я потерял
+    // время, разбирая отказ по коду, которого в запущенном драйвере могло
+    // не быть. Строка в журнале отвечает на этот вопрос сразу.
+    sys_puts(console_ep, "[USB] сборка драйвера: " __DATE__ " " __TIME__ "\n");
+
     seL4_SetMR(0, SYS_DRIVER_READY);
     seL4_Call(root_ep, seL4_MessageInfo_new(0, 0, 0, 1));
 
@@ -7538,8 +7972,16 @@ int main(int argc, char *argv[]) {
     constexpr int USB_HOTPLUG_FALLBACK_POLL_EVERY_N_TICKS = 50;
     int heartbeat_tick_count = 0;
 
+    // Сообщение "root сбросил шину" печатается НЕ там, где заморозка
+    // замечена, а в начале следующего витка — см. разбор у самой проверки.
+    bool freeze_notice_due = false;
+
     while (1) {
         seL4_Word badge = 0;
+        if (freeze_notice_due) {
+            freeze_notice_due = false;
+            sys_puts(console_ep, "[USB] Root сбросил шину, пока драйвер не отвечал — не трогаю железо до переэнумерации.\n");
+        }
         driver_state_step(USB_STEP_IDLE); // в логе watchdog'а видно, что драйвер именно простаивает
         driver_state_parked(); // см. h/driver_state.h — с этой точки root вправе нас суспендить/переносить
         seL4_MessageInfo_t info = seL4_Recv(usb_cmd_ep, &badge);
@@ -7548,9 +7990,20 @@ int main(int argc, char *argv[]) {
         // предупредить нас штатным способом. Предупреждение ждёт нас в
         // общей странице состояния — забираем его здесь, ДО любой работы
         // с железом (см. common.h/DRIVER_STATE_WORD_FREEZE).
+        //
+        // ПЕЧАТАТЬ ПРЯМО ЗДЕСЬ НЕЛЬЗЯ (аудит 2026-11-12). sys_puts — это
+        // seL4_Call к консоли, а он перезаписывает регистры сообщения: MR0
+        // только что принятого вызова превращался в 8 (SYS_PUTS), и
+        // диспетчер ниже разбирал уже не команду клиента, а остаток
+        // собственной печати — клиент получал пустой ответ "неизвестная
+        // команда" вместо отказа в формате своей команды. Чаще всего
+        // первым после заморозки приходит heartbeat-тик (у него регистров
+        // нет, и порча незаметна), поэтому на железе это не всплывало; но
+        // вызов клиента, оказавшийся первым, терялся. Здесь только ставим
+        // признак, печать — в начале следующего витка, до Recv.
         if (driver_state_freeze_requested() && !g_usb_hw_frozen) {
             g_usb_hw_frozen = true;
-            sys_puts(console_ep, "[USB] Root сбросил шину, пока драйвер не отвечал — не трогаю железо до переэнумерации.\n");
+            freeze_notice_due = true;
         }
 
         if (badge & USB_EVENT_HEARTBEAT) {
@@ -7644,7 +8097,20 @@ int main(int argc, char *argv[]) {
         // План "Сигналы драйверам" — проверяется БЕЗУСЛОВНО, до какого-либо
         // g_usb_stopped гейта ниже: сигнал обязан доходить, даже если
         // драйвер уже остановлен (иначе STOP необратим без full respawn).
-        if (seL4_MessageInfo_get_length(info) >= 1 && seL4_GetMR(0) == SYS_DRIVER_SIGNAL) {
+        //
+        // ТОЛЬКО ОТ ROOT'А (аудит 2026-11-12). Комментарии здесь и ниже
+        // всегда называли root единственным отправителем, но проверки не
+        // было: этот эндпоинт — тот же самый, на который шлют файловые
+        // команды шелл и все утилиты /sbin, и любой из них мог сам послать
+        // STOP/RESTART или снять заморозку железа посреди root'овского
+        // PERST (а ради того, чтобы драйвер не тронул MMIO в этом окне,
+        // заморозка и существует). Отличить просто: клиентам капа
+        // минтится с бейджем = PID >= 1 (main.cpp, "Mint usb storage ep"),
+        // у root'а она исходная, без бейджа, то есть badge == 0 — тот же
+        // приём, что SYS_KBD_SET_SOURCE у uart_driver. Сообщение не от
+        // root'а проваливается в диспетчер ниже и получает ответ
+        // "неизвестная команда".
+        if (badge == 0 && seL4_MessageInfo_get_length(info) >= 1 && seL4_GetMR(0) == SYS_DRIVER_SIGNAL) {
             seL4_Word sig = seL4_GetMR(1);
             if (sig == DRIVER_SIGNAL_STOP) {
                 g_usb_stopped = true;
@@ -7732,32 +8198,66 @@ int main(int argc, char *argv[]) {
         // usb_driver реально дошёл до этого Recv (т.е. не в середине
         // hub_conn_async_tick()/poll_*, см. g_usb_hw_frozen выше) прежде
         // чем root тронет регистры моста.
-        if (seL4_MessageInfo_get_length(info) >= 1 && seL4_GetMR(0) == SYS_PCIE_RESET) {
+        // badge == 0 — только root, см. разбор у SYS_DRIVER_SIGNAL выше.
+        if (badge == 0 && seL4_MessageInfo_get_length(info) >= 1 && seL4_GetMR(0) == SYS_PCIE_RESET) {
             g_usb_hw_frozen = (seL4_GetMR(1) != 0);
             seL4_SetMR(0, 0);
             seL4_Reply(seL4_MessageInfo_new(0, 0, 0, 1));
             continue;
         }
 
-        if (g_usb_stopped && seL4_MessageInfo_get_length(info) >= 1 &&
-            (seL4_GetMR(0) == 110 || seL4_GetMR(0) == 112 || seL4_GetMR(0) == 113 ||
-             seL4_GetMR(0) == 114 || seL4_GetMR(0) == 116 || seL4_GetMR(0) == 117 ||
-             seL4_GetMR(0) == 118 || seL4_GetMR(0) == 119 || seL4_GetMR(0) == 120)) {
-            // Остановлен сигналом STOP — гейтим ТОЛЬКО VFS-командную
-            // цепочку (110-120), как в плане; USB_CMD_LIST/LIST_VOLUMES/
-            // GET_ALL_SPACE (1/3/4) — безобидный readonly-опрос статуса
-            // g_usb_devices[], не трогает железо, отвечаем как обычно.
-            // cmd==119 (SYS_READ_FILE) отдельно — у него wire-формат
-            // ответа 2 слова (status, bytes_read), как в ветке
-            // dispatch_idx<0 ниже.
-            if (seL4_GetMR(0) == 119) {
-                seL4_SetMR(0, (seL4_Word)-1); seL4_SetMR(1, 0);
-                seL4_Reply(seL4_MessageInfo_new(0, 0, 0, 2));
-            } else {
-                seL4_SetMR(0, (seL4_Word)-1);
-                seL4_Reply(seL4_MessageInfo_new(0, 0, 0, 1));
+        // ГЕЙТ ФАЙЛОВЫХ КОМАНД: и по STOP, и по ЗАМОРОЗКЕ ЖЕЛЕЗА (аудит
+        // 2026-11-12).
+        //
+        // Раньше здесь проверялся только g_usb_stopped, а g_usb_hw_frozen
+        // гейтил лишь heartbeat-тик и прерывание выше. Между тем у флага
+        // заморозки в его же комментарии записано "НИКАКОГО обращения к
+        // железу вообще", и ради этого root шлёт заморозку перед PERST. На
+        // деле клиент, чей вызов пришёл в это окно (фоновое чтение на другом
+        // ядре, команда шелла), проходил до SCSI-обмена: доорбелл в
+        // контроллер посреди сброса моста, через секунду таймаут и чтение
+        // USBSTS по MMIO, затем три команды восстановления эндпоинта. При
+        // лежащем линке чтение MMIO на этой плате кончается SError и
+        // остановом ядра (см. platform.h, PLAT_PCIE_RC_TYPE1_PADDR); при
+        // поднятом — каждая такая команда стоит секунд ожидания, драйвер
+        // всё это время не PARKED, и root откладывает переэнумерацию. То же
+        // после сброса без IPC (драйвер не отвечал, предупреждение лежит в
+        // общей странице): очнувшись, драйвер брал из очереди эндпоинта
+        // накопившиеся файловые вызовы и исполнял их на контроллере, у
+        // которого после PERST нет ни колец, ни слотов.
+        //
+        // Список команд здесь обязан совпадать со списком диспетчера ниже
+        // (см. "dispatch_idx"): раньше в нём не было 121-124 и 128, которые
+        // добавились позже, — `driver usb_driver stop` не останавливал ни
+        // дописывание, ни потоковую запись.
+        //
+        // USB_CMD_LIST/LIST_VOLUMES/GET_ALL_SPACE (1/3/4) железо не трогают
+        // (место на томе кэшируется при монтировании) и отвечают как обычно.
+        // Формат отказа — тот же, что у каждой команды в диспетчере: 119
+        // отдаёт два слова, 128 три, потоковые — свой код (-1 открытие,
+        // -2 запись, -3 закрытие).
+        {
+            seL4_Word gate_cmd = (seL4_MessageInfo_get_length(info) >= 1) ? seL4_GetMR(0) : (seL4_Word)-1;
+            bool gate_is_vfs = (gate_cmd == 110 || gate_cmd == 112 || gate_cmd == 113 || gate_cmd == 114 ||
+                                gate_cmd == 116 || gate_cmd == 117 || gate_cmd == 118 || gate_cmd == 119 ||
+                                gate_cmd == 120 || gate_cmd == 121 || gate_cmd == 122 || gate_cmd == 123 ||
+                                gate_cmd == 124 || gate_cmd == 128 || gate_cmd == 129 || gate_cmd == 130);
+            if ((g_usb_stopped || g_usb_hw_frozen) && gate_is_vfs) {
+                if (gate_cmd == 119) {
+                    seL4_SetMR(0, (seL4_Word)-1); seL4_SetMR(1, 0);
+                    seL4_Reply(seL4_MessageInfo_new(0, 0, 0, 2));
+                } else if (gate_cmd == 128) {
+                    seL4_SetMR(0, (seL4_Word)-1); seL4_SetMR(1, 0); seL4_SetMR(2, 0);
+                    seL4_Reply(seL4_MessageInfo_new(0, 0, 0, 3));
+                } else if (gate_cmd == 122 || gate_cmd == 123 || gate_cmd == 124) {
+                    seL4_SetMR(0, (seL4_Word)(gate_cmd == 122 ? -1 : (gate_cmd == 123 ? -2 : -3)));
+                    seL4_Reply(seL4_MessageInfo_new(0, 0, 0, 1));
+                } else {
+                    seL4_SetMR(0, (seL4_Word)-1);
+                    seL4_Reply(seL4_MessageInfo_new(0, 0, 0, 1));
+                }
+                continue;
             }
-            continue;
         }
 
         if (seL4_MessageInfo_get_length(info) >= 1 && seL4_GetMR(0) == 1 /* USB_CMD_LIST */) {
@@ -7819,6 +8319,16 @@ int main(int argc, char *argv[]) {
                 seL4_SetMR(0, (seL4_Word)(target >= 0 ? 0 : -1));
                 seL4_SetMR(1, (seL4_Word)storage_total);
                 seL4_SetMR(2, (seL4_Word)storage_behind_hub);
+                seL4_Reply(seL4_MessageInfo_new(0, 0, 0, 3));
+                continue;
+            }
+            // Заморозка железа (см. g_usb_hw_frozen и гейт файловых команд
+            // выше): цикл питания — это control-запросы к хабу, то есть
+            // обращение к контроллеру, которого сейчас быть не должно.
+            // Разведка выше железо не трогает и отвечает в любом состоянии.
+            if (g_usb_hw_frozen) {
+                driver_state_step(USB_STEP_IDLE);
+                seL4_SetMR(0, (seL4_Word)-2); seL4_SetMR(1, 0); seL4_SetMR(2, 0);
                 seL4_Reply(seL4_MessageInfo_new(0, 0, 0, 3));
                 continue;
             }
@@ -8026,7 +8536,7 @@ int main(int argc, char *argv[]) {
 
         g_vfs_t0 = read_cntvct(); // см. g_cmd121_us
         if (cmd == 110 || cmd == 112 || cmd == 113 || cmd == 114 || cmd == 121 ||
-            cmd == 122 || cmd == 123 || cmd == 124 || cmd == 128 ||
+            cmd == 122 || cmd == 123 || cmd == 124 || cmd == 128 || cmd == 129 || cmd == 130 ||
             cmd == 116 || cmd == 117 || cmd == 118 || cmd == 119 || cmd == 120) {
             if (!g_shm_vaddr) {
                 seL4_Reply(seL4_MessageInfo_new(0, 0, 0, 0)); // нет SHM вообще — как неизвестная команда
@@ -8101,15 +8611,74 @@ int main(int argc, char *argv[]) {
             sys_puts(console_ep, "[USB]   сектор) — часть записанных данных осталась НЕДОСТУПНОЙ. Занятые\n");
             sys_puts(console_ep, "[USB]   ими кластеры НЕ освобождены: целостность ФС важнее. Проверьте носитель.\n");
         }
+        // Шаг 4: предел процесса исчерпан — это НЕ заполненный диск.
+        if (g_exfat_log_quota_hit) {
+            g_exfat_log_quota_hit = false;
+            sys_puts(console_ep, "[USB] отказ в выделении места: процесс исчерпал свой предел (см. `access`/`users`).\n");
+        }
+        // Шаг 1: резерв под root — тоже отдельная причина, не "диск полон".
+        if (g_exfat_log_reserve_hit) {
+            g_exfat_log_reserve_hit = false;
+            sys_puts(console_ep, "[USB] отказ в выделении места: свободно меньше резерва под root (20% тома).\n");
+        }
         if (g_exfat_log_dir_grow) {
             g_exfat_log_dir_grow = false;
             sys_puthex32(console_ep, "[USB] каталог вырос, кластеров стало = ", g_exfat_log_dir_grow_clusters);
             if (g_exfat_log_dir_grow_chain) sys_puts(console_ep, "[USB]   каталог переведён на FAT-цепочку (вплотную было занято).\n");
         }
 
+        // ===== ШАГ 1 МОДЕЛИ ДОСТУПА: КАЛИТКА ПРАВ =====
+        // Один в один как у blk_driver, логика общая (h/fs_policy.h). Стоит
+        // ПОСЛЕ выбора устройства по пути (dispatch_idx выше) и ДО любого
+        // обработчика: путь в общей странице к этому моменту ещё цел.
+        {
+            // Субъект проверки: обычно бейдж (pid), но у прокси-вызовов
+            // root'а — тот, от чьего имени он идёт (см. fs_policy_subject).
+            seL4_Word claimed_pid = 0;
+            if (badge == 0 && (cmd == 113 || cmd == 119) && seL4_MessageInfo_get_length(info) >= 4) {
+                // Ровно два пути прокси (SYS_PROXY_WRITE_FILE -> 113,
+                // SYS_PROXY_READ_FILE -> 119). Субъект в MR3: MR2 у команды
+                // 119 занят признаком "область загрузчика", и общий регистр
+                // на две разные вещи означал бы, что загрузчик root'а
+                // выглядит как клиент pid 1 (см. main.cpp, тот же
+                // комментарий). Длина 4 же отличает прокси от загрузчика:
+                // тот присылает три слова.
+                claimed_pid = seL4_GetMR(3);
+            }
+            // Шаг 5: право на секретные поддеревья — см. fs_has_secret_right.
+            // ВАЖНО, что проверка идёт ПОСЛЕ разбора claimed_pid: для
+            // прокси-вызовов бейдж всегда 0, и по нему не отличить "сам
+            // root" от "root за ограниченного клиента". Первая версия
+            // отличала именно по бейджу и открывала секретное поддерево
+            // любому exec-процессу — поймано своим же ТЕСТОМ 7.
+            g_fs_has_secret = fs_has_secret_right(g_fs_policy, badge, claimed_pid);
+            g_fs_subject = fs_policy_subject(badge, claimed_pid);
+            const seL4_Word fs_subject = g_fs_subject;
+            FsCmdNeed need = fs_cmd_need(cmd);
+            if (need.has_path)  my_strlcpy(g_fs_path,  g_shm_vaddr,       sizeof(g_fs_path));
+            if (need.has_path2) my_strlcpy(g_fs_path2, g_shm_vaddr + 128, sizeof(g_fs_path2));
+            bool privileged = true;
+            FsPolicyVerdict v = fs_gate_check(g_fs_policy, fs_subject, cmd, need,
+                                              g_fs_path, g_fs_path2, g_fs_stream_owner, &privileged,
+                                              g_fs_has_secret);
+            if (v != FS_POLICY_OK) {
+                sys_puthex32(console_ep, "[USB] ОТКАЗАНО В ДОСТУПЕ: pid = ", (uint32_t)fs_subject);
+                sys_puts(console_ep, fs_policy_deny_text(v));
+                sys_puts(console_ep, need.has_path ? g_fs_path : "(команда без пути)");
+                sys_puts(console_ep, "\n");
+                seL4_SetMR(0, (seL4_Word)VFS_ERR_ACCESS);
+                usb_vfs_reply(seL4_MessageInfo_new(0, 0, 0, 1));
+                continue;
+            }
+            exfat_set_request_privileged(privileged);
+            // Предел того, кто прислал команду; привилегированному — нет.
+            exfat_set_request_quota(privileged ? nullptr : fs_quota_slot(g_fs_quota, fs_subject));
+            if (cmd == 122) g_fs_stream_owner = fs_subject;
+        }
+
         if (cmd == 110) { // SYS_LS
             char path[256]; // issuse.txt №42: exFAT-имя до 255 символов, был 64
-            my_strlcpy(path, g_shm_vaddr, sizeof(path));
+            my_strlcpy(path, g_fs_path, sizeof(path));
 
             uint32_t dir_cluster;
             if (path[0] == '\0') {
@@ -8148,7 +8717,18 @@ int main(int argc, char *argv[]) {
             }
             if (dir_cluster == 0) dir_cluster = fs.root_cluster;
 
-            exfat_format_dir_listing(&fs, dir_cluster, g_shm_vaddr, 0x1000 - 8);
+            {
+                // Шаг 2: длинный формат по флагу из MR1 (бит 0 — -l, бит 1 — -h).
+                // Права на каждую запись считает сам драйвер: только у него
+                // есть страница политики, и только он знает звонящего.
+                seL4_Word ls_flags = (seL4_MessageInfo_get_length(info) >= 2) ? seL4_GetMR(1) : 0;
+                FsListCtx lctx = { g_fs_policy, g_fs_subject, g_fs_path, g_fs_has_secret };
+                ExfatListOpts lopts = { (ls_flags & 1u) != 0, (ls_flags & 2u) != 0, &lctx, fs_list_rights_cb };
+                // Опции передаём ВСЕГДА: короткий формат ими не меняется,
+                // но колбэк нужен и ему — иначе `ls` без флагов показывал
+                // бы имена секретных записей.
+                exfat_format_dir_listing(&fs, dir_cluster, g_shm_vaddr, 0x1000 - 8, &lopts);
+            }
             seL4_SetMR(0, 0);
             usb_vfs_reply(seL4_MessageInfo_new(0, 0, 0, 1));
         }
@@ -8160,8 +8740,17 @@ int main(int argc, char *argv[]) {
             // "работай с областью загрузчика ELF". /sbin сейчас живёт на SD,
             // но exec с USB-тома обязан идти тем же путём, иначе второй
             // источник затирания никуда не денется.
-            bool loader_area = (seL4_MessageInfo_get_length(info) >= 3) && (seL4_GetMR(2) != 0);
-            char*    path_at  = loader_area ? (g_shm_vaddr + LOADER_PATH_OFFSET)    : g_shm_vaddr;
+            // badge == 0 — ТОЛЬКО ROOT (аудит 2026-11-12). Область
+            // загрузчика отдана root'у и двум файловым драйверам именно
+            // затем, чтобы клиенты VFS не могли затереть ELF, который root
+            // читает прямо сейчас (issuse.txt №60). Но флаг MR2 принимался
+            // от кого угодно: клиент, у которого этих страниц нет вовсе,
+            // одним вызовом заставлял драйвер писать в них содержимое файла
+            // с USB-тома — тот самый затор, только чужими руками. Сам root
+            // сюда пока не ходит (ELF грузится с SD через blk_driver), так
+            // что для штатной работы ветка остаётся закрытой целиком.
+            bool loader_area = (badge == 0) && (seL4_MessageInfo_get_length(info) >= 3) && (seL4_GetMR(2) != 0);
+            char*    path_at  = loader_area ? (g_shm_vaddr + LOADER_PATH_OFFSET)    : g_fs_path; // шаг 1 модели доступа: проверенная копия
             char*    data_at  = loader_area ? (g_shm_vaddr + LOADER_PAYLOAD_OFFSET) : (g_shm_vaddr + VFS_PAYLOAD_OFFSET);
             uint32_t data_max = loader_area ? LOADER_PAYLOAD_MAX : VFS_PAYLOAD_MAX;
 
@@ -8181,7 +8770,7 @@ int main(int argc, char *argv[]) {
         }
         else if (cmd == 112) { // SYS_TOUCH
             char path[256]; // issuse.txt №42: exFAT-имя до 255 символов, был 64
-            my_strlcpy(path, g_shm_vaddr, sizeof(path));
+            my_strlcpy(path, g_fs_path, sizeof(path));
             bool existed = false;
             if (exfat_create_file(&fs, path, &existed)) seL4_SetMR(0, existed ? 1 : 0);
             else seL4_SetMR(0, (seL4_Word)-1);
@@ -8189,7 +8778,7 @@ int main(int argc, char *argv[]) {
         }
         else if (cmd == 113) { // SYS_WRITE_FILE (echo > file) — RPI4_USB_ALLOW_WRITE=false, см. hardware_usb_write()
             char path[256]; // issuse.txt №42: exFAT-имя до 255 символов, был 64
-            my_strlcpy(path, g_shm_vaddr, sizeof(path));
+            my_strlcpy(path, g_fs_path, sizeof(path));
             uint32_t len = seL4_GetMR(1);
             if (len > VFS_PAYLOAD_MAX) len = VFS_PAYLOAD_MAX;
 
@@ -8207,12 +8796,12 @@ int main(int argc, char *argv[]) {
             // в seL4_Call и изменить данные не может, другие клиенты
             // сериализованы vfs_lock.
             if (exfat_write_file(&fs, path, g_shm_vaddr + VFS_PAYLOAD_OFFSET, len)) seL4_SetMR(0, 0);
-            else seL4_SetMR(0, (seL4_Word)-1);
+            else seL4_SetMR(0, fs_write_fail_code());
             usb_vfs_reply(seL4_MessageInfo_new(0, 0, 0, 1));
         }
         else if (cmd == 121) { // SYS_APPEND_FILE — дописывание в конец
             char path[256]; // issuse.txt №42
-            my_strlcpy(path, g_shm_vaddr, sizeof(path));
+            my_strlcpy(path, g_fs_path, sizeof(path));
             uint32_t len = seL4_GetMR(1);
             if (len > VFS_PAYLOAD_MAX) len = VFS_PAYLOAD_MAX;
 
@@ -8233,7 +8822,7 @@ int main(int argc, char *argv[]) {
             bool ap_ok = exfat_append_file(&fs, path, g_shm_vaddr + VFS_PAYLOAD_OFFSET, len);
             g_append_us += scsi_us_since(t_ap); g_append_n++;
             if (ap_ok) seL4_SetMR(0, 0);
-            else seL4_SetMR(0, (seL4_Word)-1);
+            else seL4_SetMR(0, fs_write_fail_code());
             g_cmd121_us += scsi_us_since(g_vfs_t0);
             usb_vfs_reply(seL4_MessageInfo_new(0, 0, 0, 1));
         }
@@ -8246,26 +8835,68 @@ int main(int argc, char *argv[]) {
             // косвенным признакам: -1 открытие, -2 запись, -3 закрытие,
             // -4 поток не открыт / уже открыт.
             int rc = -4;
+            // Поток принадлежит ОДНОМУ тому и ОДНОМУ клиенту (см.
+            // g_usb_stream_idx). Вызов с путём на другой том или от
+            // другого клиента получает тот же -4, что и вызов без
+            // открытого потока: для него этого потока нет.
+            bool stream_mine = g_usb_stream.active && g_usb_stream_idx == dispatch_idx
+                               && g_usb_stream_owner == badge;
             if (cmd == 122) {
-                char path[256]; my_strlcpy(path, g_shm_vaddr, sizeof(path));
+                char path[256]; my_strlcpy(path, g_fs_path, sizeof(path));
                 if (!g_usb_stream.active) {
                     rc = exfat_stream_open(&fs, path, (uint64_t)seL4_GetMR(1), &g_usb_stream) ? 0 : -1;
+                    g_usb_stream_idx   = (rc == 0) ? dispatch_idx : -1;
+                    g_usb_stream_owner = (rc == 0) ? badge : 0;
                     g_stream_first_cluster = g_usb_stream.first_cluster;
                 }
             } else if (cmd == 123) {
                 uint32_t len = seL4_GetMR(1);
                 if (len > VFS_PAYLOAD_MAX) len = VFS_PAYLOAD_MAX;
-                if (g_usb_stream.active) rc = exfat_stream_write(&fs, &g_usb_stream, g_shm_vaddr + VFS_PAYLOAD_OFFSET, len) ? 0 : -2;
+                if (stream_mine) rc = exfat_stream_write(&fs, &g_usb_stream, g_shm_vaddr + VFS_PAYLOAD_OFFSET, len) ? 0 : -2;
             } else {
-                if (g_usb_stream.active) rc = exfat_stream_close(&fs, &g_usb_stream) ? 0 : -3;
+                if (stream_mine) {
+                    rc = exfat_stream_close(&fs, &g_usb_stream) ? 0 : -3;
+                    g_usb_stream_idx = -1; g_usb_stream_owner = 0; // закрыт в любом случае, см. exfat_stream_close
+                }
             }
             seL4_SetMR(0, rc);
             usb_vfs_reply(seL4_MessageInfo_new(0, 0, 0, 1));
         }
 
+        else if (cmd == 130) { // issuse.txt №76 — SYS_SYNC: зафиксировать на носитель
+            // Клиент просит довести до диска то, что уже записано: хвостовой
+            // сектор данных и отложенную длину файла. Без этого вызова длина
+            // доходит до носителя лишь на границе резерва кластеров (4-64 МБ),
+            // и при сбросе платы хвост лога пропадает из файла.
+            // ПОТОК НАДО СБРАСЫВАТЬ ОТДЕЛЬНО. Найдено сразу после первой
+            // версии этой команды: exfat_sync() работает с кэшем ОБЫЧНОГО
+            // пути дописывания и об активном потоке ничего не знает — то
+            // есть для логгера, который пишет потоком (а это и есть главный
+            // сценарий), команда была бы пустышкой. Порядок тот же: сначала
+            // данные потока, потом общий сброс.
+            bool ok = true;
+            if (g_usb_stream.active) ok = exfat_stream_flush(&fs, &g_usb_stream);
+            if (!exfat_sync(&fs)) ok = false;
+            seL4_SetMR(0, ok ? 0 : (seL4_Word)-1);
+            usb_vfs_reply(seL4_MessageInfo_new(0, 0, 0, 1));
+        }
+        else if (cmd == 129) { // issuse.txt №76 — проход возврата висящих кластеров
+            // MR1: 0 — только посчитать, 1 — ещё и освободить. Освобождение
+            // ТОЛЬКО если обход полный (см. правило безопасности в exfat.cpp):
+            // ошибка здесь не теряет место, а уничтожает данные.
+            bool do_free = (seL4_MessageInfo_get_length(info) >= 2 && seL4_GetMR(1) != 0);
+            ExfatFsckReport rep;
+            bool ok = exfat_fsck(&fs, do_free, &rep);
+            seL4_SetMR(0, ok ? 0 : (seL4_Word)-1);
+            seL4_SetMR(1, (seL4_Word)rep.orphan_clusters);
+            seL4_SetMR(2, (seL4_Word)rep.freed_clusters);
+            seL4_SetMR(3, (seL4_Word)rep.bytes_per_cluster);
+            seL4_SetMR(4, (seL4_Word)(rep.complete ? 1u : 0u));
+            usb_vfs_reply(seL4_MessageInfo_new(0, 0, 0, 5));
+        }
         else if (cmd == 128) { // SYS_STAT — размер/каталог/существование
             char filename[256]; // issuse.txt №42
-            my_strlcpy(filename, g_shm_vaddr, sizeof(filename));
+            my_strlcpy(filename, g_fs_path, sizeof(filename));
             uint64_t fsize = 0; bool is_dir = false;
             if (exfat_stat(&fs, filename, &fsize, &is_dir)) {
                 seL4_SetMR(0, 0);
@@ -8278,7 +8909,7 @@ int main(int argc, char *argv[]) {
         }
         else if (cmd == 114) { // SYS_READ_TEXT_FILE (cat)
             char path[256]; // issuse.txt №42: exFAT-имя до 255 символов, был 64
-            my_strlcpy(path, g_shm_vaddr, sizeof(path));
+            my_strlcpy(path, g_fs_path, sizeof(path));
 
             uint32_t copied = 0;
             bool truncated = false;
@@ -8294,22 +8925,22 @@ int main(int argc, char *argv[]) {
         }
         else if (cmd == 120) { // SYS_RM
             char path[256]; // issuse.txt №42: exFAT-имя до 255 символов, был 64
-            my_strlcpy(path, g_shm_vaddr, sizeof(path));
+            my_strlcpy(path, g_fs_path, sizeof(path));
             if (exfat_delete_file(&fs, path)) seL4_SetMR(0, 0);
             else seL4_SetMR(0, (seL4_Word)-1);
             usb_vfs_reply(seL4_MessageInfo_new(0, 0, 0, 1));
         }
         else if (cmd == 116) { // SYS_RENAME (mv)
             char old_p[256], new_p[256]; // issuse.txt №35/№42: было 32, обрезало длинные имена
-            my_strlcpy(old_p, g_shm_vaddr, sizeof(old_p));
-            my_strlcpy(new_p, g_shm_vaddr + 128, sizeof(new_p));
+            my_strlcpy(old_p, g_fs_path, sizeof(old_p));
+            my_strlcpy(new_p, g_fs_path2, sizeof(new_p));
             if (exfat_rename_file(&fs, old_p, new_p)) seL4_SetMR(0, 0);
             else seL4_SetMR(0, (seL4_Word)-1);
             usb_vfs_reply(seL4_MessageInfo_new(0, 0, 0, 1));
         }
         else if (cmd == 117) { // SYS_MKDIR
             char path[256]; // issuse.txt №42: exFAT-имя до 255 символов, был 64
-            my_strlcpy(path, g_shm_vaddr, sizeof(path));
+            my_strlcpy(path, g_fs_path, sizeof(path));
             bool existed = false;
             if (exfat_mkdir(&fs, path, &existed)) seL4_SetMR(0, 0);
             else seL4_SetMR(0, existed ? 1 : (seL4_Word)-1);
@@ -8317,7 +8948,7 @@ int main(int argc, char *argv[]) {
         }
         else if (cmd == 118) { // SYS_CD
             char path[256]; // issuse.txt №42: exFAT-имя до 255 символов, был 64
-            my_strlcpy(path, g_shm_vaddr, sizeof(path));
+            my_strlcpy(path, g_fs_path, sizeof(path));
             if (exfat_cd(&fs, path)) seL4_SetMR(0, 0);
             else seL4_SetMR(0, (seL4_Word)-1);
             usb_vfs_reply(seL4_MessageInfo_new(0, 0, 0, 1));

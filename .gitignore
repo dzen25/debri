@@ -27,3 +27,5 @@ obj/
 .claude
 pico-dirtyJtag/
 promt.md
+AUDIT-PROMPT.md
+MD.LLM

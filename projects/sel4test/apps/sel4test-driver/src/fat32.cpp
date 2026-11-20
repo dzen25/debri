@@ -49,7 +49,18 @@ bool fat32_init(FAT32_Instance* fs, block_read_fn read_func, block_write_fn writ
     
     // Сохраняем метаданные (с защитой от заведомо невалидных значений на диске,
     // которые иначе привели бы к порче загрузочного сектора/FAT при записи, см. ниже)
-    fs->bytes_per_sector = bpb->bytes_per_sector == 0 ? 512 : bpb->bytes_per_sector;
+    // ЖЁСТКИЙ ОТКАЗ, А НЕ ПОДСТАНОВКА ДЕФОЛТА. Весь остальной код этого
+    // файла считает сектор равным 512 байтам буквально: рабочие буферы FAT
+    // объявлены как char buf[512] на стеке, а индекс в них считается как
+    // (fat_offset % bytes_per_sector) / 4. Если взять размер сектора с
+    // диска буквально (а раньше подменялся только ноль), то том с
+    // bytes_per_sector = 4096 даёт индекс до 1023 при 128 допустимых —
+    // выход за стековый буфер, причём в fat_set_entry НА ЗАПИСЬ. Том с
+    // любым другим размером сектора нам всё равно не обслужить: блочный
+    // драйвер работает блоками по 512 байт. Тот же приём и по той же
+    // причине уже стоит в exfat.cpp (bytes_per_sector_shift != 9).
+    if (bpb->bytes_per_sector != 512) return false;
+    fs->bytes_per_sector = 512;
     fs->sectors_per_cluster = bpb->sectors_per_cluster == 0 ? 8 : bpb->sectors_per_cluster;
     fs->reserved_sectors = bpb->reserved_sectors == 0 ? 32 : bpb->reserved_sectors;
     fs->fat_count = bpb->fat_count == 0 ? 2 : bpb->fat_count;

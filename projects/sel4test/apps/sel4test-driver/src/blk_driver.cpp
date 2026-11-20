@@ -1,6 +1,7 @@
 #include <sel4/sel4.h>
 #include "h/common.h"
 #include "h/driver_state.h"
+#include "h/fs_policy.h" // шаг 1 модели доступа: проверка прав на путь
 #include "h/exfat.h"
 #include "h/platform.h"
 #include "h/gpio.h"
@@ -257,6 +258,49 @@ constexpr const char* USER_ROOT_DIR = "/root";
 
 // --- Вспомогательные функции ---
 static ExfatStream g_blk_stream = {}; // потоковая запись, см. h/exfat.h
+
+// =====================================================================
+// ШАГ 1 МОДЕЛИ ДОСТУПА — КАЛИТКА ПРАВ (замысел целиком: situation.txt,
+// раскладка страницы: h/fs_policy.h).
+// Проверка стоит в ОДНОМ месте главного цикла, а не в пятнадцати
+// обработчиках: обработчик, про который забыли, — это не "неполная
+// функция", а открытая дверь, и найти её потом нечем. Поэтому таблица
+// ниже обязана покрывать КАЖДУЮ команду, а неизвестная команда считается
+// требующей прав на запись (fail closed).
+// =====================================================================
+static volatile seL4_Word *g_fs_policy = nullptr;
+// ПРОВЕРЕННАЯ копия пути. Обработчики обязаны брать путь ОТСЮДА, а не из
+// общей страницы: клиент (или другой процесс — страница общая для всех)
+// перепишет её между проверкой и использованием. Нас это уже кусало,
+// бывший issuse.txt №60.
+static char g_fs_path[256];
+static char g_fs_path2[256]; // второй путь, он есть только у SYS_RENAME
+static seL4_Word g_fs_stream_owner = 0;
+// Субъект ТЕКУЩЕЙ команды. Нужен не только калитке: длинный листинг
+// (`ls -l`) считает права на каждую запись для того же субъекта, а он
+// вычисляется один раз в калитке — держать второе вычисление рядом значит
+// однажды их разъехаться.
+static seL4_Word g_fs_subject = 0;
+// Шаг 5: была ли у ТЕКУЩЕЙ команды капа на секретные поддеревья. Нужна и
+// калитке, и листингу (он прячет секретные записи), а вычисляется один
+// раз — держать второе вычисление рядом значит однажды их разъехать.
+static bool g_fs_has_secret = false;
+
+// Код отказа для путей ЗАПИСИ: причину знает exfat (флаги взводятся в
+// точке выделения), а назвать её обязан ответ клиенту — иначе человек
+// видит "не удалось записать" и ищет заполненный диск.
+// Флаги НЕ сбрасываем: их печатает начало следующей итерации главного
+// цикла, и эта печать остаётся на месте.
+static inline seL4_Word fs_write_fail_code() {
+    if (g_exfat_log_quota_hit)   return (seL4_Word)VFS_ERR_QUOTA;
+    if (g_exfat_log_reserve_hit) return (seL4_Word)VFS_ERR_RESERVE;
+    return (seL4_Word)-1;
+}
+// Шаг 4: страница учёта предела на процесс (на ЗАПИСЬ, в отличие от
+// политики — см. h/fs_policy.h, почему страниц две).
+static volatile uint64_t *g_fs_quota = nullptr; // кто открыл потоковую запись (cmd 122)
+
+
 
 static void my_memcpy(void *dest, const void *src, int n) {
     // По 8 байт там, где ОБА адреса выровнены — см. подробный разбор в
@@ -1272,6 +1316,44 @@ static bool blk_try_card_back(seL4_CPtr console_ep) {
 // seL4_Send на явный слот + Delete — функционально то же самое, что
 // seL4_Reply, только с явным слотом, который остаётся адресуемым снаружи
 // (из root'а) всё это время.
+// Шаг 2 модели доступа: права на КАЖДУЮ запись листинга для того, кто
+// спрашивает. Полный путь собираем здесь же: правило выбирается по
+// префиксу, значит одно имя файла без каталога ничего не решает.
+struct FsListCtx {
+    volatile seL4_Word* page;
+    seL4_Word           subject;
+    const char*         dir;        // листаемый каталог (уже проверенная копия пути)
+    bool                has_secret; // есть ли у звонящего капа на секретные поддеревья
+};
+// Возвращает false, если запись показывать нельзя вовсе (шаг 5).
+static bool fs_list_rights_cb(void* ctx_v, const char* name, bool is_dir, char out[4]) {
+    (void)is_dir;
+    FsListCtx* ctx = (FsListCtx*)ctx_v;
+    char full[320];
+    int n = 0;
+    for (const char* p = ctx->dir; *p && n < 250; p++) full[n++] = *p;
+    if (n > 0 && full[n-1] != '/' && n < 250) full[n++] = '/';
+    for (const char* p = name; *p && n < 318; p++) full[n++] = *p;
+    full[n] = '\0';
+    // ШАГ 5 ПЕРВЫМ: секретное не показываем никому без капы — ни в
+    // правах, ни даже именем. Это проверка пути, а не субъекта, поэтому
+    // она выше любых разговоров о политике и привилегиях.
+    if (!ctx->has_secret && fs_path_is_secret(ctx->page, full)) return false;
+
+    seL4_Word w = fs_policy_word(ctx->page, ctx->subject);
+    if ((w & FS_POLICY_VALID) == 0) {
+        // Процесс не под моделью — ему можно всё, и честнее показать "rwx",
+        // чем прочерки.
+        out[0]='r'; out[1]='w'; out[2]='x'; out[3]='\0';
+        return true;
+    }
+    seL4_Word user = (w >> FS_POLICY_SHIFT_USER) & 0xFF;
+    uint8_t rights = 0;
+    if (!fs_policy_rights_for(ctx->page, ctx->subject, user, full, &rights)) rights = 0;
+    fs_rights_print(rights, out);
+    return true;
+}
+
 static inline void blk_vfs_reply(seL4_MessageInfo_t info) {
     seL4_Send(VFS_PENDING_REPLY_SLOT, info);
     seL4_CNode_Delete(SELF_CNODE_SLOT, VFS_PENDING_REPLY_SLOT, 8);
@@ -1298,6 +1380,18 @@ int main(int argc, char *argv[]) {
     // инициализации железа.
     driver_state_init(PLAT_DRIVER_STATE_VADDR, 3, ipc->msg[BOOT_DRIVER_STATE_PRESENT]);
     seL4_CPtr console_ep = ipc->msg[BOOT_CONSOLE_EP];
+    // Шаг 1 модели доступа: страница политики (только для чтения, см.
+    // main.cpp). Нет страницы — нет ограничений, поведение прежнее.
+    // ЗДЕСЬ ТОЛЬКО ЧТЕНИЕ ФЛАГА, БЕЗ ЕДИНОЙ ПЕЧАТИ. Печать — это IPC-вызов,
+    // а он затирает msg[], из которого boot-параметры ниже ещё НЕ прочитаны
+    // (my_ep, timer_ep, капы нотификаций). Первая версия печатала здесь, и
+    // blk_driver падал по CapFault на seL4_Recv с "капой" 135 — это был
+    // байт моей же строки, попавший в msg[7]. Сообщение переехало ниже, к
+    // остальным стартовым строкам.
+    const bool fs_policy_present = (ipc->msg[BOOT_FS_POLICY_PRESENT] != 0);
+    if (fs_policy_present) g_fs_policy = (volatile seL4_Word *)PLAT_FS_POLICY_VADDR;
+    g_fs_quota  = (volatile uint64_t *)PLAT_FS_QUOTA_VADDR; // шаг 4: учёт предела, НА ЗАПИСЬ
+
     seL4_CPtr my_ep   = ipc->msg[7]; // BOOT_BLK_EP
     seL4_CPtr timer_ep = ipc->msg[BOOT_TIMER_EP]; // Фикс зависания (см. situation.txt): нужен для SYS_TIMER_HEARTBEAT_SUBSCRIBE ниже
     seL4_CPtr self_tcb = ipc->msg[BOOT_SELF_TCB_CAP]; // Фаза 6.1 (продолжение, см. ROADMAP.md)
@@ -1334,6 +1428,11 @@ int main(int argc, char *argv[]) {
     }
 
     if (LOG_BLK) sys_puts(console_ep, "\n[BLK] Server online.\n");
+    // Шаг 1 модели доступа — печать ТОЛЬКО здесь, когда все boot-параметры
+    // уже прочитаны из msg[] (см. комментарий выше).
+    sys_puts(console_ep, fs_policy_present
+        ? "[BLK] политика доступа к ФС подключена (страница только для чтения)\n"
+        : "[BLK] политики доступа к ФС нет — ограничения прав не действуют\n");
 
     // --- ДИНАМИЧЕСКИЙ ЗАПРОС SHM ---
     if (LOG_BLK) sys_puts(console_ep, "[BLK] Requesting SHM from kernel...\n");
@@ -1573,15 +1672,87 @@ int main(int argc, char *argv[]) {
             sys_puts(console_ep, "[BLK]   сектор) — часть записанных данных осталась НЕДОСТУПНОЙ. Занятые\n");
             sys_puts(console_ep, "[BLK]   ими кластеры НЕ освобождены: целостность ФС важнее. Проверьте носитель.\n");
         }
+        // Шаг 1 модели доступа: отказ по резерву под root печатаем словами.
+        // Иначе пользователь видит "не удалось записать" при 20% свободного
+        // места и ищет дефект файловой системы.
+        // Шаг 4: предел процесса исчерпан — это НЕ заполненный диск, и
+        // путать их нельзя: действия разные.
+        if (g_exfat_log_quota_hit) {
+            g_exfat_log_quota_hit = false;
+            sys_puts(console_ep, "[BLK] отказ в выделении места: процесс исчерпал свой предел (см. `access`/`users`).\n");
+        }
+        if (g_exfat_log_reserve_hit) {
+            g_exfat_log_reserve_hit = false;
+            sys_puts(console_ep, "[BLK] отказ в выделении места: свободно меньше резерва под root (20% тома).\n");
+            sys_puts(console_ep, "[BLK]   Это ограничение для непривилегированных процессов, а не заполненный диск.\n");
+        }
         if (g_exfat_log_dir_grow) {
             g_exfat_log_dir_grow = false;
             sys_puthex32(console_ep, "[BLK] каталог вырос, кластеров стало = ", g_exfat_log_dir_grow_clusters);
             if (g_exfat_log_dir_grow_chain) sys_puts(console_ep, "[BLK]   каталог переведён на FAT-цепочку (вплотную было занято).\n");
         }
 
+        // ===== ШАГ 1 МОДЕЛИ ДОСТУПА: КАЛИТКА ПРАВ =====
+        // Стоит ДО всех обработчиков и ПОСЛЕ SaveCaller — значит отказ
+        // отвечает клиенту тем же путём, что успех (blk_vfs_reply), и
+        // reply-капа не остаётся висеть в слоте.
+        // Бейдж капы ФС — это pid звонящего (Mint в spawn_process, main.cpp);
+        // 0 означает самого root, у него записи в таблице нет и он не
+        // ограничен.
+        {
+            // Субъект проверки: обычно бейдж (pid), но у прокси-вызовов
+            // root'а — тот, от чьего имени он идёт (см. fs_policy_subject).
+            seL4_Word claimed_pid = 0;
+            if (sender_badge == 0 && (cmd == 113 || cmd == 119) && seL4_MessageInfo_get_length(info) >= 4) {
+                // Ровно два пути прокси (SYS_PROXY_WRITE_FILE -> 113,
+                // SYS_PROXY_READ_FILE -> 119). Субъект в MR3: MR2 у команды
+                // 119 занят признаком "область загрузчика", и общий регистр
+                // на две разные вещи означал бы, что загрузчик root'а
+                // выглядит как клиент pid 1 (см. main.cpp, тот же
+                // комментарий). Длина 4 же отличает прокси от загрузчика:
+                // тот присылает три слова.
+                claimed_pid = seL4_GetMR(3);
+            }
+            // Шаг 5: право на секретные поддеревья — см. fs_has_secret_right.
+            // ВАЖНО, что проверка идёт ПОСЛЕ разбора claimed_pid: для
+            // прокси-вызовов бейдж всегда 0, и по нему не отличить "сам
+            // root" от "root за ограниченного клиента". Первая версия
+            // отличала именно по бейджу и открывала секретное поддерево
+            // любому exec-процессу — поймано своим же ТЕСТОМ 7.
+            g_fs_has_secret = fs_has_secret_right(g_fs_policy, sender_badge, claimed_pid);
+            g_fs_subject = fs_policy_subject(sender_badge, claimed_pid);
+            const seL4_Word fs_subject = g_fs_subject;
+            FsCmdNeed need = fs_cmd_need(cmd);
+            // Путь копируем В СВОЮ ПАМЯТЬ ДО проверки и дальше работаем
+            // ТОЛЬКО с копией — см. комментарий у g_fs_path.
+            if (need.has_path)  my_strlcpy(g_fs_path,  g_shm_vaddr,       sizeof(g_fs_path));
+            if (need.has_path2) my_strlcpy(g_fs_path2, g_shm_vaddr + 128, sizeof(g_fs_path2));
+
+            bool privileged = true;
+            FsPolicyVerdict v = fs_gate_check(g_fs_policy, fs_subject, cmd, need,
+                                              g_fs_path, g_fs_path2, g_fs_stream_owner, &privileged,
+                                              g_fs_has_secret);
+            if (v != FS_POLICY_OK) {
+                sys_puthex32(console_ep, "[BLK] ОТКАЗАНО В ДОСТУПЕ: pid = ", (uint32_t)fs_subject);
+                sys_puts(console_ep, fs_policy_deny_text(v));
+                sys_puts(console_ep, need.has_path ? g_fs_path : "(команда без пути)");
+                sys_puts(console_ep, "\n");
+                seL4_SetMR(0, (seL4_Word)VFS_ERR_ACCESS);
+                blk_vfs_reply(seL4_MessageInfo_new(0, 0, 0, 1));
+                continue;
+            }
+            // Резерв места под root действует на всех, кроме привилегированных.
+            exfat_set_request_privileged(privileged);
+            // Предел того, кто прислал команду. Привилегированному предел
+            // не ставится вовсе: иначе однажды окажется, что том нечем
+            // починить, потому что у root'а кончилась квота.
+            exfat_set_request_quota(privileged ? nullptr : fs_quota_slot(g_fs_quota, fs_subject));
+            if (cmd == 122) g_fs_stream_owner = fs_subject;
+        }
+
         if (cmd == 110) { // SYS_LS
             char path[256]; // issuse.txt №42: exFAT-имя до 255 символов, был 64
-            my_strlcpy(path, g_shm_vaddr, sizeof(path));
+            my_strlcpy(path, g_fs_path, sizeof(path));
 
             uint32_t dir_cluster;
             if (path[0] == '\0') {
@@ -1623,7 +1794,18 @@ int main(int argc, char *argv[]) {
             // exfat_format_dir_listing обходит ВСЮ цепочку/пробег кластеров
             // каталога, поэтому каталоги, не помещающиеся в один кластер,
             // перечисляются полностью. Лимит — размер первой страницы SHM.
-            exfat_format_dir_listing(&g_file_system, dir_cluster, g_shm_vaddr, 0x1000 - 8);
+            {
+                // Шаг 2: длинный формат по флагу из MR1 (бит 0 — -l, бит 1 — -h).
+                // Права на каждую запись считает сам драйвер: только у него
+                // есть страница политики, и только он знает звонящего.
+                seL4_Word ls_flags = (seL4_MessageInfo_get_length(info) >= 2) ? seL4_GetMR(1) : 0;
+                FsListCtx lctx = { g_fs_policy, g_fs_subject, g_fs_path, g_fs_has_secret };
+                ExfatListOpts lopts = { (ls_flags & 1u) != 0, (ls_flags & 2u) != 0, &lctx, fs_list_rights_cb };
+                // Опции передаём ВСЕГДА: короткий формат ими не меняется,
+                // но колбэк нужен и ему — иначе `ls` без флагов показывал
+                // бы имена секретных записей.
+                exfat_format_dir_listing(&g_file_system, dir_cluster, g_shm_vaddr, 0x1000 - 8, &lopts);
+            }
             seL4_SetMR(0, 0);
             blk_vfs_reply(seL4_MessageInfo_new(0, 0, 0, 1));
         }
@@ -1655,9 +1837,40 @@ int main(int argc, char *argv[]) {
             seL4_SetMR(3 * EXFAT_IO_TAG_MAX + 6, 0); // обработчик целиком не меряем — см. usb_driver/g_cmd121_us
             blk_vfs_reply(seL4_MessageInfo_new(0, 0, 0, 3 * EXFAT_IO_TAG_MAX + 7));
         }
+        else if (cmd == 130) { // issuse.txt №76 — SYS_SYNC: зафиксировать на носитель
+            // Клиент просит довести до диска то, что уже записано: хвостовой
+            // сектор данных и отложенную длину файла. Без этого вызова длина
+            // доходит до носителя лишь на границе резерва кластеров (4-64 МБ),
+            // и при сбросе платы хвост лога пропадает из файла.
+            // ПОТОК НАДО СБРАСЫВАТЬ ОТДЕЛЬНО. Найдено сразу после первой
+            // версии этой команды: exfat_sync() работает с кэшем ОБЫЧНОГО
+            // пути дописывания и об активном потоке ничего не знает — то
+            // есть для логгера, который пишет потоком (а это и есть главный
+            // сценарий), команда была бы пустышкой. Порядок тот же: сначала
+            // данные потока, потом общий сброс.
+            bool ok = true;
+            if (g_blk_stream.active) ok = exfat_stream_flush(&g_file_system, &g_blk_stream);
+            if (!exfat_sync(&g_file_system)) ok = false;
+            seL4_SetMR(0, ok ? 0 : (seL4_Word)-1);
+            blk_vfs_reply(seL4_MessageInfo_new(0, 0, 0, 1));
+        }
+        else if (cmd == 129) { // issuse.txt №76 — проход возврата висящих кластеров
+            // MR1: 0 — только посчитать, 1 — ещё и освободить. Освобождение
+            // ТОЛЬКО если обход полный (см. правило безопасности в exfat.cpp):
+            // ошибка здесь не теряет место, а уничтожает данные.
+            bool do_free = (seL4_MessageInfo_get_length(info) >= 2 && seL4_GetMR(1) != 0);
+            ExfatFsckReport rep;
+            bool ok = exfat_fsck(&g_file_system, do_free, &rep);
+            seL4_SetMR(0, ok ? 0 : (seL4_Word)-1);
+            seL4_SetMR(1, (seL4_Word)rep.orphan_clusters);
+            seL4_SetMR(2, (seL4_Word)rep.freed_clusters);
+            seL4_SetMR(3, (seL4_Word)rep.bytes_per_cluster);
+            seL4_SetMR(4, (seL4_Word)(rep.complete ? 1u : 0u));
+            blk_vfs_reply(seL4_MessageInfo_new(0, 0, 0, 5));
+        }
         else if (cmd == 128) { // SYS_STAT — размер/каталог/существование
             char filename[256];
-            my_strlcpy(filename, g_shm_vaddr, sizeof(filename));
+            my_strlcpy(filename, g_fs_path, sizeof(filename));
             uint64_t fsize = 0; bool is_dir = false;
             if (exfat_stat(&g_file_system, filename, &fsize, &is_dir)) {
                 seL4_SetMR(0, 0);
@@ -1716,7 +1929,7 @@ int main(int argc, char *argv[]) {
 
         else if (cmd == 112) { // SYS_TOUCH
             char path[256]; // issuse.txt №42: exFAT-имя до 255 символов, был 64
-            my_strlcpy(path, g_shm_vaddr, sizeof(path)); // Спасаем имя файла со стека
+            my_strlcpy(path, g_fs_path, sizeof(path)); // Спасаем имя файла со стека
             bool existed = false;
             if (exfat_create_file(&g_file_system, path, &existed)) seL4_SetMR(0, existed ? 1 : 0); // 1 = уже существовал, ничего не создали
             else seL4_SetMR(0, -1);
@@ -1725,7 +1938,7 @@ int main(int argc, char *argv[]) {
 
         else if (cmd == 113) { // SYS_WRITE_FILE (echo > file)
             char path[256]; // issuse.txt №42: exFAT-имя до 255 символов, был 64
-            my_strlcpy(path, g_shm_vaddr, sizeof(path)); // Спасаем путь
+            my_strlcpy(path, g_fs_path, sizeof(path)); // Спасаем путь
             uint32_t len = seL4_GetMR(1);
             if (len > VFS_PAYLOAD_MAX) len = VFS_PAYLOAD_MAX;
 
@@ -1744,7 +1957,7 @@ int main(int argc, char *argv[]) {
             // в seL4_Call и изменить данные не может, другие клиенты
             // сериализованы vfs_lock.
             if (exfat_write_file(&g_file_system, path, g_shm_vaddr + VFS_PAYLOAD_OFFSET, len)) seL4_SetMR(0, 0);
-            else seL4_SetMR(0, -1);
+            else seL4_SetMR(0, fs_write_fail_code());
             blk_vfs_reply(seL4_MessageInfo_new(0, 0, 0, 1));
         }
 
@@ -1752,7 +1965,7 @@ int main(int argc, char *argv[]) {
             // Раскладка та же, что у cmd 113 выше; отличие ровно одно —
             // exfat_append_file() вместо exfat_write_file().
             char path[256]; // issuse.txt №42
-            my_strlcpy(path, g_shm_vaddr, sizeof(path));
+            my_strlcpy(path, g_fs_path, sizeof(path));
             uint32_t len = seL4_GetMR(1);
             if (len > VFS_PAYLOAD_MAX) len = VFS_PAYLOAD_MAX;
 
@@ -1760,7 +1973,7 @@ int main(int argc, char *argv[]) {
             bool ap_ok = exfat_append_file(&g_file_system, path, g_shm_vaddr + VFS_PAYLOAD_OFFSET, len);
             g_append_us += blk_us_since(t_ap); g_append_n++;
             if (ap_ok) seL4_SetMR(0, 0);
-            else seL4_SetMR(0, -1);
+            else seL4_SetMR(0, fs_write_fail_code());
             blk_vfs_reply(seL4_MessageInfo_new(0, 0, 0, 1));
         }
 
@@ -1774,7 +1987,7 @@ int main(int argc, char *argv[]) {
             // -4 поток не открыт / уже открыт.
             int rc = -4;
             if (cmd == 122) {
-                char path[256]; my_strlcpy(path, g_shm_vaddr, sizeof(path));
+                char path[256]; my_strlcpy(path, g_fs_path, sizeof(path));
                 if (!g_blk_stream.active) rc = exfat_stream_open(&g_file_system, path, (uint64_t)seL4_GetMR(1), &g_blk_stream) ? 0 : -1;
             } else if (cmd == 123) {
                 uint32_t len = seL4_GetMR(1);
@@ -1789,7 +2002,7 @@ int main(int argc, char *argv[]) {
 
         else if (cmd == 114) { // SYS_READ_TEXT_FILE (cat)
             char path[256]; // issuse.txt №42: exFAT-имя до 255 символов, был 64
-            my_strlcpy(path, g_shm_vaddr, sizeof(path));
+            my_strlcpy(path, g_fs_path, sizeof(path));
 
             // Читаем напрямую в SHM, чтобы shell мог сразу это распечатать
             uint32_t copied = 0;
@@ -1807,7 +2020,7 @@ int main(int argc, char *argv[]) {
 
         else if (cmd == 120) { // SYS_RM
             char path[256]; // issuse.txt №42: exFAT-имя до 255 символов, был 64
-            my_strlcpy(path, g_shm_vaddr, sizeof(path));
+            my_strlcpy(path, g_fs_path, sizeof(path));
             if (exfat_delete_file(&g_file_system, path)) seL4_SetMR(0, 0);
             else seL4_SetMR(0, -1);
             blk_vfs_reply(seL4_MessageInfo_new(0, 0, 0, 1));
@@ -1815,8 +2028,8 @@ int main(int argc, char *argv[]) {
 
         else if (cmd == 116) { // SYS_RENAME (mv)
             char old_p[256], new_p[256]; // issuse.txt №35/№42: было 32, обрезало длинные имена
-            my_strlcpy(old_p, g_shm_vaddr, sizeof(old_p));
-            my_strlcpy(new_p, g_shm_vaddr + 128, sizeof(new_p)); // Ожидаем новое имя по смещению 128
+            my_strlcpy(old_p, g_fs_path, sizeof(old_p));
+            my_strlcpy(new_p, g_fs_path2, sizeof(new_p)); // Ожидаем новое имя по смещению 128
             if (exfat_rename_file(&g_file_system, old_p, new_p)) seL4_SetMR(0, 0);
             else seL4_SetMR(0, -1);
             blk_vfs_reply(seL4_MessageInfo_new(0, 0, 0, 1));
@@ -1824,7 +2037,7 @@ int main(int argc, char *argv[]) {
 
         else if (cmd == 117) { // SYS_MKDIR
             char path[256]; // issuse.txt №42: exFAT-имя до 255 символов, был 64
-            my_strlcpy(path, g_shm_vaddr, sizeof(path));
+            my_strlcpy(path, g_fs_path, sizeof(path));
             bool existed = false;
             if (exfat_mkdir(&g_file_system, path, &existed)) seL4_SetMR(0, 0);
             else seL4_SetMR(0, existed ? 1 : -1); // 1 = уже существовал
@@ -1833,7 +2046,7 @@ int main(int argc, char *argv[]) {
         
         else if (cmd == 118) { // SYS_CD
             char path[256]; // issuse.txt №42: exFAT-имя до 255 символов, был 64
-            my_strlcpy(path, g_shm_vaddr, sizeof(path));
+            my_strlcpy(path, g_fs_path, sizeof(path));
             if (exfat_cd(&g_file_system, path)) seL4_SetMR(0, 0);
             else seL4_SetMR(0, -1);
             blk_vfs_reply(seL4_MessageInfo_new(0, 0, 0, 1));

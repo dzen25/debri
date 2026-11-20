@@ -1,6 +1,7 @@
 #include <sel4/sel4.h>
 #include "h/common.h"
 #include "h/platform.h"
+#include "h/fs_policy.h" // шаг 1 модели доступа: команда access
 #include <stdint.h>
 
 // Адреса для синхронизации доступа к VFS и TTY
@@ -115,6 +116,36 @@ static void print_ip(seL4_CPtr console_ep, const uint8_t ip[4]) {
     sys_putdec(ip[1]); sys_puts(console_ep, ".");
     sys_putdec(ip[2]); sys_puts(console_ep, ".");
     sys_putdec(ip[3]);
+}
+
+// Шаг 1/2 модели доступа: человекочитаемое состояние процесса. Печатаем
+// СЛОВАМИ: читать шестнадцатеричное слово и сверяться с h/fs_policy.h при
+// каждом вопросе "что можно этому процессу" — ровно та работа, которую
+// машина должна делать за человека.
+// Сами ПРАВА здесь не печатаются: они зависят от пути (правило выбирается
+// по самому длинному совпавшему префиксу), поэтому их показывает `ls -l`
+// для конкретных файлов, а список правил — `access list`.
+static void show_fs_policy(seL4_CPtr console_ep, seL4_CPtr root_ep, int pid) {
+    seL4_SetMR(0, SYS_GET_FS_POLICY);
+    seL4_SetMR(1, (seL4_Word)pid);
+    seL4_Call(root_ep, seL4_MessageInfo_new(0, 0, 0, 2));
+    seL4_Word word = seL4_GetMR(0);
+    seL4_Word page_ok = seL4_GetMR(1);
+
+    sys_puts(console_ep, "  pid ");
+    sys_putdec((seL4_Word)pid);
+    if (!page_ok) {
+        sys_puts(console_ep, ": страница политики недоступна — ограничения не работают вовсе.\n");
+        return;
+    }
+    if ((word & FS_POLICY_VALID) == 0) {
+        sys_puts(console_ep, ": не под моделью доступа (полный доступ, как и у всей системы до неё).\n");
+        return;
+    }
+    sys_puts(console_ep, ": под моделью доступа, пользователь ");
+    sys_putdec((word >> FS_POLICY_SHIFT_USER) & 0xFF);
+    if (word & FS_POLICY_PRIVILEGED) sys_puts(console_ep, ", привилегирован (резерв места не действует, вправе менять политику)");
+    sys_puts(console_ep, "\n    права на конкретные пути — из правил, см. 'access list'\n");
 }
 
 static void print_mac(seL4_CPtr console_ep, const uint8_t mac[6]) {
@@ -813,6 +844,82 @@ static void wifi_print_not_ready(seL4_CPtr console_ep, int status) {
     else sys_puts(console_ep, "wifi_driver is still starting up (SDIO/firmware bring-up) — try again shortly.\n");
 }
 
+// Единственное место, которое кладёт SSID/пароль в control-plane SHM и
+// звонит драйверу. Два вызывающих — подкоманда `wifi connect` и автозапуск
+// при загрузке (wifi_autostart() ниже); держать у них по своей копии этой
+// раскладки нельзя: офсеты и обязательное зануление пароля разъехались бы
+// при первой же правке одного из них.
+// pass == nullptr либо пустая строка -> ОТКРЫТАЯ сеть (драйвер понимает это
+// по pass_len == 0). Возвращает код WifiConnectResult драйвера (0 = успех).
+// secret: пароль ЛИБО 32 сырых байта PMK (secret_is_pmk) — поэтому длина
+// передаётся явно: в PMK законно встречается нулевой байт, и strlen тут соврёт.
+// secret_len == 0 — открытая сеть.
+// out_pmk/out_pmk_valid: PMK, который вычислил драйвер; по нему вызывающий
+// сохраняет сеть, чтобы на карте не лежал пароль (см. PATH_WIFI_PQW).
+static seL4_Word wifi_send_connect(seL4_CPtr console_ep, seL4_CPtr wifi_ep,
+                                   const char *ssid, const char *secret, int secret_len,
+                                   bool secret_is_pmk, bool verbose,
+                                   uint8_t *out_pmk, bool *out_pmk_valid) {
+    char *shm = shm_base;
+    uint32_t ssid_len = 0; while (ssid[ssid_len] && ssid_len < 32) ssid_len++;
+    uint32_t pass_len = (secret_len > 0 && secret != nullptr) ? (uint32_t)secret_len : 0;
+    if (pass_len > 63) pass_len = 63;
+    if (out_pmk_valid) *out_pmk_valid = false;
+
+    *(uint32_t*)(shm + WIFI_SHM_SSID_LEN_OFFSET) = ssid_len;
+    for (uint32_t i = 0; i < 32; i++) (shm + WIFI_SHM_SSID_OFFSET)[i] = (i < ssid_len) ? ssid[i] : '\0';
+    *(uint32_t*)(shm + WIFI_SHM_PASS_LEN_OFFSET) = pass_len;
+    for (uint32_t i = 0; i < 64; i++) (shm + WIFI_SHM_PASS_OFFSET)[i] = (i < pass_len) ? secret[i] : '\0';
+    shm[WIFI_SHM_PASS_IS_PMK_OFFSET] = secret_is_pmk ? 1 : 0;
+
+    sys_puts(console_ep, "Connecting to \""); sys_puts(console_ep, ssid);
+    if (pass_len == 0) {
+        sys_puts(console_ep, "\" (открытая сеть, БЕЗ шифрования) — this can take up to ~15s...\n");
+    } else if (secret_is_pmk) {
+        sys_puts(console_ep, "\" (WPA2-PSK, ключ из знакомых сетей) — this can take up to ~15s...\n");
+    } else {
+        sys_puts(console_ep, "\" (WPA2-PSK) — this can take up to ~15s while firmware completes the 4-way handshake...\n");
+    }
+
+    seL4_SetMR(0, WIFI_CMD_CONNECT);
+    seL4_SetMR(1, verbose ? 1 : 0); // "-l" — подробный лог самого драйвера на время этой команды
+    seL4_MessageInfo_t conn_reply = seL4_Call(wifi_ep, seL4_MessageInfo_new(0, 0, 0, 2));
+    seL4_Word result = seL4_GetMR(0);
+    seL4_Word reason = seL4_GetMR(1);
+    // MR2..MR5 — PMK (4 слова по 8 байт), MR6 — есть ли он (у открытой сети нет).
+    // ДЛИНУ ОТВЕТА ПРОВЕРЯЕМ ЯВНО: со старым /service/wifi.elf (если прошить
+    // только одну партицию) ответ будет из двух слов, и MR6 прочитался бы из
+    // остатков буфера — ненулевой мусор уехал бы в файл знакомых сетей ВМЕСТО
+    // ключа. Это был бы молчаливый порченый файл, худший из возможных исходов.
+    if (out_pmk != nullptr && seL4_MessageInfo_get_length(conn_reply) >= 7 && seL4_GetMR(6) != 0) {
+        for (int w = 0; w < 4; w++) {
+            seL4_Word packed = seL4_GetMR(2 + w);
+            for (int b = 0; b < 8; b++) out_pmk[w * 8 + b] = (uint8_t)((packed >> (b * 8)) & 0xFF);
+        }
+        if (out_pmk_valid) *out_pmk_valid = true;
+    }
+
+    // Фаза 5.3 (least-privilege): пароль в SHM нужен был только на время
+    // этого (синхронного) вызова — wifi_driver уже вернулся, дальше он ему
+    // не нужен. Раньше зануление делал сам wifi_driver (Фаза 5.1), но теперь
+    // у него read-only доступ к control-plane странице (main.cpp,
+    // shm_page_readonly_for_role) — эту запись выполняет shell, у которого и
+    // так RW здесь (он же пароль сюда и положил).
+    for (uint32_t i = 0; i < 64; i++) (shm + WIFI_SHM_PASS_OFFSET)[i] = 0;
+    *(uint32_t*)(shm + WIFI_SHM_PASS_LEN_OFFSET) = 0;
+    shm[WIFI_SHM_PASS_IS_PMK_OFFSET] = 0;
+
+    if (result == 0) {
+        sys_puts(console_ep, "Connected!\n");
+        my_strlcpy(g_wifi_current_ssid, ssid, sizeof(g_wifi_current_ssid));
+    } else {
+        sys_puts(console_ep, "Connect FAILED (code "); sys_putdec(result);
+        sys_puts(console_ep, ", reason "); sys_putdec(reason);
+        sys_puts(console_ep, ") — see driver log above for details.\n");
+    }
+    return result;
+}
+
 // Возвращает true, если mailbox разблокировался сам (операция реально
 // завершилась), false — если пришлось снимать блокировку по таймауту (см.
 // использование в "ping": печатать статистику серии имеет смысл только в
@@ -894,7 +1001,9 @@ static int sys_getpid(seL4_CPtr root_ep) {
 }
 
 #define CWD_SIZE 64
-#define SHM_TOTAL_SIZE 16384
+// SHM_TOTAL_SIZE больше НЕ определяется здесь — см. h/platform.h и разбор
+// бага там же: местная копия 16384 отстала от раскладки и ломала запись
+// файлов через область полезной нагрузки.
 // Стартовое значение отражает то, куда blk_driver сам переходит при
 // монтировании (см. USER_ROOT_DIR/fat32_cd в blk_driver.cpp main()) — иначе
 // pwd/приглашение показывали бы "/" пока реальный cwd на сервере уже "/root".
@@ -1003,6 +1112,29 @@ static void build_absolute_path(char* target, const char* arg, int max_len) {
 // vfs_lock_with_path() в h/sys_client.h.
 // path == nullptr оставлен для команд, которым путь не нужен вообще
 // (например SYS_SYNC) и для тех, кто уже держит мьютекс сам.
+// Шаг 1 модели доступа: "нет такого файла" и "не разрешено" — разные вещи,
+// и печатать их одинаково значит отправлять человека искать несуществующий
+// файл вместо того, чтобы посмотреть права. Драйвер уже напечатал СВОЮ
+// строку с причиной и путём; здесь отмечаем это для той команды, которую
+// набрал человек. Возвращает true, если напечатала (тогда вызывающему не
+// надо печатать своё сообщение).
+static bool vfs_reported_access_denied(int rc, const char *what) {
+    if (rc == VFS_ERR_QUOTA) {
+        sys_puts(0, what);
+        sys_puts(0, ": не хватило места — исчерпан предел ВАШЕГО процесса (см. 'access').\n");
+        return true;
+    }
+    if (rc == VFS_ERR_RESERVE) {
+        sys_puts(0, what);
+        sys_puts(0, ": не хватило места — свободного меньше резерва под root (20% тома).\n");
+        return true;
+    }
+    if (rc != VFS_ERR_ACCESS) return false;
+    sys_puts(0, what);
+    sys_puts(0, ": отказано в доступе (причина и путь — в строке драйвера выше)\n");
+    return true;
+}
+
 static int vfs_syscall(int syscall_num, seL4_CPtr blk_ep, const char *path = nullptr) {
     vfs_lock();
     if (path != nullptr) my_strlcpy(shm_base, path, SHM_TOTAL_SIZE);
@@ -1063,6 +1195,109 @@ static bool fetch_usb_volume_list(seL4_CPtr usb_storage_ep, UsbVolumeList &out) 
 }
 
 // --- "Знакомые сети" Wi-Fi (Милстоун 4.4, см. wifi_driver.cpp) ---
+// Ввод пароля БЕЗ ЭХА. Печатаем звёздочки: совсем без обратной связи
+// человек не понимает, идёт ли ввод вообще (и начинает жать клавиши
+// повторно). Backspace поддержан — иначе опечатка в пароле означает
+// начать всё заново.
+// Пароль НЕ попадает ни в историю команд, ни в журнал консоли: он не
+// проходит через обычный разбор строки.
+static int read_password(seL4_CPtr console_ep, const char *prompt, char *out, int cap) {
+    sys_puts(console_ep, prompt);
+    sys_flush(console_ep);
+    int n = 0;
+    while (true) {
+        char c = sys_read_blocking(console_ep);
+        if (c == '\r' || c == '\n') { sys_puts(console_ep, "\n"); break; }
+        if (c == 127 || c == 8) { // Backspace
+            if (n > 0) { n--; sys_puts(console_ep, "\b \b"); sys_flush(console_ep); }
+            continue;
+        }
+        if (c == 3 || c == 27) { // Ctrl+C или ESC — отмена ввода
+            sys_puts(console_ep, "\n");
+            return -1;
+        }
+        if ((unsigned char)c < 32) continue;
+        if (n < cap - 1) { out[n++] = c; sys_puts(console_ep, "*"); sys_flush(console_ep); }
+    }
+    out[n] = '\0';
+    return n;
+}
+
+// Правка /etc/acl: строка "<субъект>|<путь>|<права>". Истина — файл, поэтому
+// здесь обычное чтение-перезапись (append у драйверов нет, см. pqw.txt).
+// removing == true — убрать строку этого субъекта с этим путём.
+static bool acl_upsert_rc(seL4_CPtr console_ep, seL4_CPtr blk_ep, const char *subj,
+                          const char *path, const char *rights, bool removing, int *out_rc);
+static bool acl_upsert(seL4_CPtr console_ep, seL4_CPtr blk_ep, const char *subj,
+                       const char *path, const char *rights, bool removing) {
+    return acl_upsert_rc(console_ep, blk_ep, subj, path, rights, removing, nullptr);
+}
+static bool acl_upsert_rc(seL4_CPtr console_ep, seL4_CPtr blk_ep, const char *subj,
+                          const char *path, const char *rights, bool removing, int *out_rc) {
+    char aclpath[256];
+    build_absolute_path(aclpath, PATH_ACL, (int)sizeof(aclpath));
+    // Файла может не быть — это норма, тогда начинаем с пустого содержимого.
+    if (vfs_syscall(114, blk_ep, aclpath) != 0) g_pqw_old[0] = '\0';
+    else my_strlcpy(g_pqw_old, shm_base + VFS_PAYLOAD_OFFSET, (int)sizeof(g_pqw_old));
+
+    int subj_len = (int)my_strlen(subj);
+    int path_len = (int)my_strlen(path);
+    int out = 0;
+    bool replaced = false;
+    const char *line = g_pqw_old;
+    while (*line) {
+        const char *end = line;
+        while (*end && *end != '\n') end++;
+        int len = (int)(end - line);
+        // Совпадение по субъекту И пути: правило заменяется, а не плодится.
+        bool same = (len > subj_len + path_len + 1)
+                 && line[subj_len] == '|'
+                 && line[subj_len + 1 + path_len] == '|';
+        for (int i = 0; same && i < subj_len; i++) if (line[i] != subj[i]) same = false;
+        for (int i = 0; same && i < path_len; i++) if (line[subj_len + 1 + i] != path[i]) same = false;
+
+        if (same) {
+            replaced = true;
+            if (!removing && out + subj_len + path_len + 8 < (int)sizeof(g_pqw_new)) {
+                for (int i = 0; i < subj_len; i++) g_pqw_new[out++] = subj[i];
+                g_pqw_new[out++] = '|';
+                for (int i = 0; i < path_len; i++) g_pqw_new[out++] = path[i];
+                g_pqw_new[out++] = '|';
+                for (int i = 0; rights[i]; i++) g_pqw_new[out++] = rights[i];
+                g_pqw_new[out++] = '\n';
+            }
+        } else if (len > 0 && out + len + 1 < (int)sizeof(g_pqw_new)) {
+            for (int i = 0; i < len; i++) g_pqw_new[out++] = line[i];
+            g_pqw_new[out++] = '\n';
+        }
+        line = (*end == '\n') ? end + 1 : end;
+    }
+    if (!replaced && !removing && out + subj_len + path_len + 8 < (int)sizeof(g_pqw_new)) {
+        for (int i = 0; i < subj_len; i++) g_pqw_new[out++] = subj[i];
+        g_pqw_new[out++] = '|';
+        for (int i = 0; i < path_len; i++) g_pqw_new[out++] = path[i];
+        g_pqw_new[out++] = '|';
+        for (int i = 0; rights[i]; i++) g_pqw_new[out++] = rights[i];
+        g_pqw_new[out++] = '\n';
+    }
+    if (removing && !replaced) {
+        sys_puts(console_ep, "access: такого правила в /etc/acl не было.\n");
+        return true;
+    }
+    g_pqw_new[out] = '\0';
+
+    vfs_lock();
+    my_strlcpy(shm_base, aclpath, SHM_TOTAL_SIZE);
+    my_strlcpy(shm_base + VFS_PAYLOAD_OFFSET, g_pqw_new, SHM_TOTAL_SIZE - (int)VFS_PAYLOAD_OFFSET);
+    seL4_SetMR(0, 113); // SYS_WRITE_FILE
+    seL4_SetMR(1, (seL4_Word)out);
+    seL4_Call(blk_ep, seL4_MessageInfo_new(0, 0, 0, 2));
+    int rc = (int)seL4_GetMR(0);
+    vfs_unlock();
+    if (out_rc) *out_rc = rc;
+    return rc == 0;
+}
+
 // Формат PATH_WIFI_PQW: одна сеть на строку, "имясети|пароль". Всё через
 // тот же синхронный blk_ep-протокол (SYS_TOUCH=112/SYS_READ_TEXT_FILE=114/
 // SYS_WRITE_FILE=113), что уже используют "touch"/"cat"/"echo >" — блокирует
@@ -1124,6 +1359,59 @@ static bool wifi_pqw_find(const char* filedata, const char* ssid, char* pass_out
     return false;
 }
 
+// --- Поле секрета знакомой сети: PMK ("#"+64hex) либо пароль (старый формат).
+// Почему различение однозначно и почему хранится именно PMK — см. комментарий
+// у PATH_WIFI_PQW в h/platform.h. ---
+static int wifi_hexval(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static void wifi_pmk_to_field(const uint8_t *pmk, char *out /* >= 66 байт */) {
+    static const char hex[] = "0123456789abcdef";
+    out[0] = '#';
+    for (int i = 0; i < WIFI_PMK_BYTES; i++) {
+        out[1 + i * 2]     = hex[(pmk[i] >> 4) & 0xF];
+        out[1 + i * 2 + 1] = hex[pmk[i] & 0xF];
+    }
+    out[WIFI_PMK_HEX_FIELD_LEN] = '\0';
+}
+
+static bool wifi_field_to_pmk(const char *field, uint8_t *pmk) {
+    if (field[0] != '#') return false;
+    int n = 0; while (field[n]) n++;
+    if (n != WIFI_PMK_HEX_FIELD_LEN) return false;
+    for (int i = 0; i < WIFI_PMK_BYTES; i++) {
+        int hi = wifi_hexval(field[1 + i * 2]);
+        int lo = wifi_hexval(field[1 + i * 2 + 1]);
+        if (hi < 0 || lo < 0) return false;
+        pmk[i] = (uint8_t)((hi << 4) | lo);
+    }
+    return true;
+}
+
+// Ищет знакомую сеть и отдаёт её секрет в виде, готовом для отправки драйверу.
+// 0 — не найдена, 1 — нашёлся ПАРОЛЬ (старая запись, её стоит заменить на PMK
+// после успешного входа), 2 — нашёлся готовый PMK.
+// secret_out — не меньше 64 байт; для PMK это 32 СЫРЫХ байта, не строка.
+static int wifi_pqw_lookup(seL4_CPtr blk_ep, const char *ssid, char *secret_out, int *secret_len_out) {
+    char field[128];
+    if (!wifi_pqw_read_all(blk_ep, g_pqw_old, sizeof(g_pqw_old))) return 0;
+    if (!wifi_pqw_find(g_pqw_old, ssid, field, (int)sizeof(field))) return 0;
+
+    uint8_t pmk[WIFI_PMK_BYTES];
+    if (wifi_field_to_pmk(field, pmk)) {
+        for (int i = 0; i < WIFI_PMK_BYTES; i++) secret_out[i] = (char)pmk[i];
+        *secret_len_out = WIFI_PMK_BYTES;
+        return 2;
+    }
+    int n = my_strlcpy(secret_out, field, 64);
+    *secret_len_out = n;
+    return (n > 0) ? 1 : 0;
+}
+
 // Перезаписывает PATH_WIFI_PQW целиком (у blk_driver нет append — см.
 // net_driver.cpp/platform.h). mode: 0=upsert(ssid,pass) — обновляет пароль,
 // если сеть уже известна, иначе добавляет новую строку; 1=remove(ssid) —
@@ -1176,7 +1464,7 @@ static bool wifi_pqw_rewrite(seL4_CPtr console_ep, seL4_CPtr blk_ep, const char*
     build_absolute_path(pqw, PATH_WIFI_PQW, (int)sizeof(pqw));
     vfs_lock();
     my_strlcpy(shm_base, pqw, SHM_TOTAL_SIZE);
-    my_strlcpy(shm_base + VFS_PAYLOAD_OFFSET, g_pqw_new, SHM_TOTAL_SIZE - VFS_PAYLOAD_OFFSET);
+    my_strlcpy(shm_base + VFS_PAYLOAD_OFFSET, g_pqw_new, SHM_TOTAL_SIZE - (int)VFS_PAYLOAD_OFFSET);
     seL4_SetMR(0, 113); // SYS_WRITE_FILE
     seL4_SetMR(1, (seL4_Word)out_len);
     seL4_Call(blk_ep, seL4_MessageInfo_new(0, 0, 0, 2));
@@ -1188,6 +1476,115 @@ static bool wifi_pqw_rewrite(seL4_CPtr console_ep, seL4_CPtr blk_ep, const char*
                                            : "[WIFI][PQW] ОШИБКА записи файла знакомых сетей.\n");
     }
     return ret_val == 0;
+}
+
+// Записывает в знакомые сети PMK, а НЕ пароль — именно ради этого драйвер
+// возвращает PMK из WIFI_CMD_CONNECT. Одна точка записи для обеих причин:
+// явного "&&save" и автоматической замены старой парольной записи.
+static bool wifi_pqw_store_pmk(seL4_CPtr console_ep, seL4_CPtr blk_ep, const char *ssid,
+                               const uint8_t *pmk, bool verbose) {
+    char field[WIFI_PMK_HEX_FIELD_LEN + 1];
+    wifi_pmk_to_field(pmk, field);
+    if (!wifi_pqw_read_all(blk_ep, g_pqw_old, sizeof(g_pqw_old))) g_pqw_old[0] = '\0';
+    return wifi_pqw_rewrite(console_ep, blk_ep, g_pqw_old, /*mode=*/0, ssid, field, verbose);
+}
+
+// =====================================================================
+// АВТОЗАПУСК Wi-Fi ПРИ ЗАГРУЗКЕ (PATH_WIFI_AUTOSTART, см. h/platform.h).
+// Зачем: авто-переподключение в драйвере возвращает УПАВШУЮ связь, но не
+// поднимает её после перезагрузки платы — а плата умеет перезагружаться
+// сама (issuse.txt №76). Без этого шага автономность неполная: сеть ждёт
+// человека с клавиатурой.
+// Устроено НАМЕРЕННО необязательным: нет файла — ровно прежнее поведение,
+// ни одной лишней секунды до приглашения. Есть файл — платим ожиданием
+// bring-up (до ~20с) и join (до ~15с) ОДИН раз, на загрузке.
+// Ни одна ветка не может подвесить шелл навсегда: все ожидания ограничены,
+// любая неудача печатается и отдаёт управление приглашению.
+// =====================================================================
+static void wifi_autostart(seL4_CPtr console_ep, seL4_CPtr blk_ep, seL4_CPtr wifi_ep, seL4_CPtr timer_ep) {
+    if (wifi_ep == 0 || shm_base == nullptr) return;
+
+    char path[256]; // issuse.txt №60 — путь готовим в своём буфере
+    build_absolute_path(path, PATH_WIFI_AUTOSTART, (int)sizeof(path));
+    if (vfs_syscall(114, blk_ep, path) != 0) return; // SYS_READ_TEXT_FILE: файла нет — это НОРМА, молча выходим
+
+    char conf[256];
+    my_strlcpy(conf, shm_base + VFS_PAYLOAD_OFFSET, (int)sizeof(conf));
+
+    // Первая непустая строка не из '#': "имясети" либо "имясети -o".
+    char ssid[33]; ssid[0] = '\0';
+    bool open_net = false;
+    {
+        const char *line = conf;
+        while (*line) {
+            const char *end = line;
+            while (*end && *end != '\n' && *end != '\r') end++;
+            if (*line != '#' && end != line) {
+                int n = 0;
+                const char *t = line;
+                while (t < end && *t != ' ' && *t != '\t' && n < 32) ssid[n++] = *t++;
+                ssid[n] = '\0';
+                while (t < end && (*t == ' ' || *t == '\t')) t++;
+                if (t + 1 < end && t[0] == '-' && t[1] == 'o') open_net = true;
+                break;
+            }
+            line = (*end) ? end + 1 : end;
+        }
+    }
+    if (ssid[0] == '\0') {
+        sys_puts(console_ep, "[WIFI] автозапуск: файл есть, но имя сети в нём не найдено — пропускаю.\n");
+        return;
+    }
+
+    // Драйвер уже работает — значит это НЕ первый шелл (или кто-то успел
+    // поднять Wi-Fi руками). Второй раз автозапуск не нужен.
+    if (sys_wifi_status() != 0) return;
+
+    sys_puts(console_ep, "[WIFI] автозапуск по "); sys_puts(console_ep, PATH_WIFI_AUTOSTART);
+    sys_puts(console_ep, ": сеть \""); sys_puts(console_ep, ssid);
+    sys_puts(console_ep, "\", это займёт до ~35с...\n");
+
+    shm_base[WIFI_SHM_VERBOSE_OFFSET] = 0; // фоновый bring-up без подробностей
+    if (sys_start_wifi() != 0) {
+        sys_puts(console_ep, "[WIFI] автозапуск: не удалось запустить драйвер, пропускаю.\n");
+        return;
+    }
+    // Ровно тот же ограниченный цикл ожидания, что у "wifi start -l".
+    int st = sys_wifi_status();
+    for (int i = 0; i < 100 && st == 1; i++) { sys_sleep(timer_ep, 200); st = sys_wifi_status(); }
+    if (st != 2) {
+        sys_puts(console_ep, "[WIFI] автозапуск: драйвер не дошёл до готовности (см. лог выше), сеть не поднята.\n");
+        return;
+    }
+    wifi_pqw_ensure_file(console_ep, blk_ep, false);
+
+    char secret[64];
+    int  secret_len = 0;
+    bool secret_is_pmk = false;
+    bool stored_was_password = false;
+    if (!open_net) {
+        int r = wifi_pqw_lookup(blk_ep, ssid, secret, &secret_len);
+        if (r == 0) {
+            sys_puts(console_ep, "[WIFI] автозапуск: эта сеть не в знакомых — сделайте один раз\n");
+            sys_puts(console_ep, "       'wifi connect <ssid> <пароль> &&save', дальше автозапуск сработает сам.\n");
+            return;
+        }
+        secret_is_pmk = (r == 2);
+        stored_was_password = (r == 1);
+    }
+    uint8_t got_pmk[WIFI_PMK_BYTES];
+    bool got_pmk_valid = false;
+    seL4_Word res = wifi_send_connect(console_ep, wifi_ep, ssid, secret, secret_len,
+                                      secret_is_pmk, false, got_pmk, &got_pmk_valid);
+    // Та же замена старой парольной записи на ключ, что и у ручного connect:
+    // иначе автозапуск оставлял бы пароль на карте навсегда.
+    if (got_pmk_valid && stored_was_password && res == 0) {
+        if (wifi_pqw_store_pmk(console_ep, blk_ep, ssid, got_pmk, false)) {
+            sys_puts(console_ep, "[WIFI][PQW] пароль этой сети на карте заменён ключом (PMK).\n");
+        }
+    }
+    for (int i = 0; i < (int)sizeof(secret); i++) secret[i] = 0;
+    for (int i = 0; i < WIFI_PMK_BYTES; i++) got_pmk[i] = 0;
 }
 
 static void sys_pipe_wr_close(int fd) {
@@ -1316,7 +1713,13 @@ static void run_grep_file(char *arg, seL4_CPtr blk_ep, seL4_CPtr usb_storage_ep)
 // shm_base, sys_client_init()/sys_exit() не нужны (шелл уже инициализирован
 // и не завершается после одной команды).
 
-static void run_ls(char *arg, seL4_CPtr blk_ep, seL4_CPtr usb_storage_ep, seL4_CPtr root_ep) {
+// ls_flags: бит 0 — длинный формат (-l), бит 1 — размер по-человечески (-h).
+// Формат строки собирает ДРАЙВЕР (exfat_format_dir_listing): только у него
+// есть и метки времени записей, и страница политики, по которой считаются
+// права на каждую запись. Шелл бы для этого всё равно спросил драйвер по
+// файлу на каждую строку.
+static void run_ls(char *arg, seL4_CPtr blk_ep, seL4_CPtr usb_storage_ep, seL4_CPtr root_ep,
+                   seL4_Word ls_flags = 0) {
     char *shm = shm_base;
     if (arg) build_absolute_path(shm, arg, SHM_TOTAL_SIZE);
     else build_absolute_path(shm, "", SHM_TOTAL_SIZE);
@@ -1361,8 +1764,17 @@ static void run_ls(char *arg, seL4_CPtr blk_ep, seL4_CPtr usb_storage_ep, seL4_C
     // забираем результат ПОСЛЕ маршрутизации, а не до.
     char lspath[256];
     my_strlcpy(lspath, shm, (int)sizeof(lspath));
-    if (vfs_syscall(110, target_ep, lspath) != 0) { // SYS_LS — на успехе пишет листинг прямо в shm
-        sys_puts(0, "ls: cannot access: No such file or directory\n");
+    // Флаги едут вторым регистром, поэтому своим вызовом, а не через
+    // vfs_syscall() (та посылает ровно одно слово).
+    vfs_lock();
+    my_strlcpy(shm_base, lspath, SHM_TOTAL_SIZE);
+    seL4_SetMR(0, 110); // SYS_LS — на успехе пишет листинг прямо в shm
+    seL4_SetMR(1, ls_flags);
+    seL4_Call(target_ep, seL4_MessageInfo_new(0, 0, 0, 2));
+    int ls_rc = (int)seL4_GetMR(0);
+    vfs_unlock();
+    if (ls_rc != 0) {
+        if (!vfs_reported_access_denied(ls_rc, "ls")) sys_puts(0, "ls: cannot access: No such file or directory\n");
         return;
     }
     sys_puts(0, shm);
@@ -1423,6 +1835,7 @@ static void run_cat(char *arg, seL4_CPtr blk_ep, seL4_CPtr usb_storage_ep) {
     vfs_lock(); // держим на весь цикл — иначе чужой ls/touch между чанками испортит SHM
     uint32_t offset = 0;
     bool file_found = false;
+    int cat_rc = 0; // код последнего ответа драйвера, см. ниже
     bool stopped_unsafe = false;
 
     while (1) {
@@ -1431,7 +1844,7 @@ static void run_cat(char *arg, seL4_CPtr blk_ep, seL4_CPtr usb_storage_ep) {
         seL4_SetMR(1, offset);
         seL4_Call(target_ep, seL4_MessageInfo_new(0, 0, 0, 2));
         int status = (int)seL4_GetMR(0);
-        if (status != 0) break;
+        if (status != 0) { cat_rc = status; break; } // шаг 1 модели доступа: отличить отказ от "нет файла"
 
         int bytes_read = (int)seL4_GetMR(1);
         file_found = true;
@@ -1454,7 +1867,7 @@ static void run_cat(char *arg, seL4_CPtr blk_ep, seL4_CPtr usb_storage_ep) {
     vfs_unlock();
 
     if (!file_found) {
-        sys_puts(0, "File not found or is a directory.\n");
+        if (!vfs_reported_access_denied(cat_rc, "cat")) sys_puts(0, "File not found or is a directory.\n");
     } else {
         sys_puts(0, "\n");
         if (stopped_unsafe) {
@@ -1593,7 +2006,7 @@ static void run_touch(char *arg, seL4_CPtr blk_ep, seL4_CPtr usb_storage_ep) {
             sys_puts(0, "touch: '");
             sys_puts(0, start_of_arg);
             sys_puts(0, "' уже существует — ничего не делаю\n");
-        } else if (status != 0) {
+        } else if (status != 0 && !vfs_reported_access_denied(status, "touch")) {
             sys_puts(0, "touch: failed to create '");
             sys_puts(0, start_of_arg);
             sys_puts(0, "'\n");
@@ -1638,7 +2051,8 @@ static void run_rm(char *arg, seL4_CPtr blk_ep, seL4_CPtr usb_storage_ep) {
         char rpath[256]; // issuse.txt №60 — см. vfs_syscall()
         build_absolute_path(rpath, start_of_arg, (int)sizeof(rpath));
         seL4_CPtr target_ep = route_vfs_path(rpath, blk_ep, usb_storage_ep);
-        if (vfs_syscall(120, target_ep, rpath) != 0) {
+        int rm_rc = vfs_syscall(120, target_ep, rpath);
+        if (rm_rc != 0 && !vfs_reported_access_denied(rm_rc, "rm")) {
             sys_puts(0, "rm: cannot remove '");
             sys_puts(0, start_of_arg);
             sys_puts(0, "': No such file or directory\n");
@@ -1873,6 +2287,90 @@ static void usb_put_dec(uint32_t val) {
     sys_puts(0, &buf[i + 1]);
 }
 
+// issuse.txt №76 — `fsck [--free] [путь]`: возврат висящих кластеров.
+// Зачем команда, а не проход при монтировании: освобождение кластеров при
+// ошибке обхода уничтожает данные, поэтому решение принимает человек, увидев
+// отчёт. Без --free проход только считает.
+// ПРО ПОЛНОМОЧИЯ. Команда НЕ ограничена админом сознательно: правильный
+// проход физически не может тронуть достижимый кластер (см. правило
+// "полный обход или ничего" в exfat.cpp), то есть прав он даёт меньше, чем
+// обычный `rm`, который этой же капой доступен и так. Опасность здесь не в
+// звонящем, а в ошибке самого обхода. Если решим ограничить — механизм
+// готов: бейдж капы ФС это pid звонящего (Mint в spawn_process), а badge == 0
+// означает root.
+// issuse.txt №76 — `sync [путь]`: довести до носителя то, что уже записано.
+// Зачем команда нужна человеку: длина файла доходит до диска лишь на границе
+// резерва кластеров (4-64 МБ) или при любой операции с каталогом, а сброс
+// платы при залипании шины случается без предупреждения. После `sync` потеря
+// при сбросе ограничена тем, что записано ПОСЛЕ него.
+static void run_sync(char *arg, seL4_CPtr blk_ep, seL4_CPtr usb_ep) {
+    char path[256];
+    char *p = arg; while (*p == ' ') p++;
+    if (*p == '\0') my_strlcpy(path, "/", sizeof(path));
+    else my_strlcpy(path, p, sizeof(path));
+    seL4_CPtr ep = route_vfs_path(path, blk_ep, usb_ep);
+    vfs_lock();
+    my_strlcpy(shm_base, path, SHM_TOTAL_SIZE);
+    seL4_SetMR(0, 130);
+    seL4_Call(ep, seL4_MessageInfo_new(0, 0, 0, 1));
+    int st = (int)seL4_GetMR(0);
+    vfs_unlock();
+    sys_puts(0, st == 0 ? "sync: зафиксировано на носитель\n"
+                        : "sync: ОШИБКА — не удалось зафиксировать (см. лог драйвера)\n");
+}
+
+static void run_fsck(char *arg, seL4_CPtr blk_ep, seL4_CPtr usb_ep) {
+    bool do_free = false;
+    char *p = arg;
+    while (*p == ' ') p++;
+    if (p[0]=='-' && p[1]=='-' && p[2]=='f' && p[3]=='r' && p[4]=='e' && p[5]=='e') {
+        do_free = true; p += 6;
+        while (*p == ' ') p++;
+    }
+    char path[256];
+    if (*p == '\0') my_strlcpy(path, "/", sizeof(path));
+    else my_strlcpy(path, p, sizeof(path));
+
+    seL4_CPtr ep = route_vfs_path(path, blk_ep, usb_ep);
+    vfs_lock();
+    my_strlcpy(shm_base, path, SHM_TOTAL_SIZE);
+    seL4_SetMR(0, 129);
+    seL4_SetMR(1, do_free ? 1u : 0u);
+    seL4_Call(ep, seL4_MessageInfo_new(0, 0, 0, 2));
+    int st = (int)seL4_GetMR(0);
+    uint32_t orphan = (uint32_t)seL4_GetMR(1);
+    uint32_t freed  = (uint32_t)seL4_GetMR(2);
+    uint32_t bpc    = (uint32_t)seL4_GetMR(3);
+    uint32_t complete = (uint32_t)seL4_GetMR(4);
+    vfs_unlock();
+
+    if (complete == 0) {
+        sys_puts(0, "fsck: обход НЕПОЛНЫЙ — не освобождено ничего.\n");
+        sys_puts(0, "      Освобождать по неполному обходу нельзя: освобождённый достижимый\n");
+        sys_puts(0, "      кластер будет выдан другому файлу.\n");
+    }
+    if (st != 0 && complete != 0) {
+        sys_puts(0, "fsck: том не отдал битовую карту — проход не выполнен.\n");
+        return;
+    }
+    sys_puts(0, "fsck: висящих кластеров ");
+    usb_put_dec(orphan);
+    if (bpc != 0) {
+        sys_puts(0, ", это ");
+        usb_put_dec((uint32_t)(((uint64_t)orphan * bpc) / (1024u * 1024u)));
+        sys_puts(0, " МБ");
+    }
+    sys_puts(0, "\n");
+    if (do_free) {
+        sys_puts(0, "fsck: освобождено кластеров ");
+        usb_put_dec(freed);
+        sys_puts(0, "\n");
+    } else if (orphan > 0) {
+        sys_puts(0, "fsck: это только подсчёт; освободить: fsck --free [путь]\n");
+    }
+    if (complete != 0 && orphan == 0) sys_puts(0, "fsck: висящих кластеров нет, том чист.\n");
+}
+
 static void run_usb(seL4_CPtr root_ep) {
     seL4_SetMR(0, 144); // SYS_USB_LIST
     seL4_Call(root_ep, seL4_MessageInfo_new(0, 0, 0, 1));
@@ -2003,6 +2501,78 @@ int main(int argc, char *argv[]) {
             sys_puts(console_ep, "\n");
         }
     }
+    // ШАГ 3 модели доступа: первое включение. Признак — пользователей нет
+    // ни одного (/etc/users отсутствует или пуст). Тогда просим задать
+    // пароль root ПРЕЖДЕ ВСЕГО ОСТАЛЬНОГО, как и записано в замысле.
+    // ОТСТУПЛЕНИЕ, сознательное: требование не делается непропускаемым.
+    // Пока пользователей нет, никто ничем и не ограничен — значит
+    // пропущенный пароль ничего не ослабляет по сравнению с тем, что было
+    // до модели доступа. А вот запереть человека в цикле ввода на плате,
+    // где могла, например, не смонтироваться карта, — реальный риск
+    // остаться без шелла вообще.
+    {
+        vfs_lock();
+        seL4_SetMR(0, SYS_USER_LIST);
+        seL4_Call(root_ep, seL4_MessageInfo_new(0, 0, 0, 1));
+        int user_count = (int)seL4_GetMR(0);
+        vfs_unlock();
+        if (user_count == 0) {
+            sys_puts(console_ep, "\n=== ПЕРВОЕ ВКЛЮЧЕНИЕ ===\n");
+            sys_puts(console_ep, "Пользователей ещё нет. Задайте пароль root — он понадобится,\n");
+            sys_puts(console_ep, "чтобы потом входить обратно под полными полномочиями.\n");
+            // ПУСТАЯ СТРОКА, а не только ESC: байт 0x1B через беспроводной
+            // UART-мост доходит не всегда, и человек, нажавший ESC,
+            // оставался в приглашении пароля (поймано на железе). Пустая
+            // строка работает на любом канале.
+            sys_puts(console_ep, "Пропустить — пустая строка (или ESC). Тогда задайте позже командой\n");
+            sys_puts(console_ep, "  users add root 3\n");
+            for (int attempt = 0; attempt < 3; attempt++) {
+                char p1[65], p2[65];
+                if (read_password(console_ep, "Пароль root: ", p1, (int)sizeof(p1)) <= 0) {
+                    sys_puts(console_ep, "Пропущено. Не забудьте 'users add root 3'.\n");
+                    break;
+                }
+                if (read_password(console_ep, "Повторите: ", p2, (int)sizeof(p2)) < 0) {
+                    for (int i = 0; i < (int)sizeof(p1); i++) p1[i] = 0;
+                    break;
+                }
+                bool same = (my_strcmp(p1, p2) == 0);
+                for (int i = 0; i < (int)sizeof(p2); i++) p2[i] = 0;
+                if (!same) {
+                    for (int i = 0; i < (int)sizeof(p1); i++) p1[i] = 0;
+                    sys_puts(console_ep, "Пароли не совпали, попробуйте снова.\n");
+                    continue;
+                }
+                int plen = (int)my_strlen(p1);
+                const char *nm = "root";
+                seL4_SetMR(0, SYS_USER_ADD);
+                seL4_SetMR(1, 3);
+                seL4_SetMR(2, 4);
+                seL4_SetMR(3, (seL4_Word)plen);
+                for (int i = 0; i < 4; i++) seL4_SetMR(4 + i, (seL4_Word)(uint8_t)nm[i]);
+                for (int i = 0; i < plen; i++) seL4_SetMR(8 + i, (seL4_Word)(uint8_t)p1[i]);
+                seL4_Call(root_ep, seL4_MessageInfo_new(0, 0, 0, (seL4_Word)(8 + plen)));
+                int rc = (int)(int32_t)seL4_GetMR(0);
+                for (int i = 0; i < (int)sizeof(p1); i++) p1[i] = 0;
+                if (rc >= 0) {
+                    sys_puts(console_ep, "Пароль root задан. Правило доступа для него — весь том.\n");
+                    acl_upsert(console_ep, blk_ep, "root", "/", "rwx", false);
+                    seL4_SetMR(0, SYS_RELOAD_ACL);
+                    seL4_Call(root_ep, seL4_MessageInfo_new(0, 0, 0, 1));
+                    break;
+                }
+                sys_puts(console_ep, "Не удалось записать пользователя (см. строку root'а выше).\n");
+                break;
+            }
+            sys_puts(console_ep, "=========================\n\n");
+        }
+    }
+
+    // Автозапуск Wi-Fi — ДО первого приглашения, но ПОСЛЕ баннера и
+    // режима демона: если файла нет (а по умолчанию его нет), не стоит
+    // ничего, см. wifi_autostart().
+    wifi_autostart(console_ep, blk_ep, wifi_ep, timer_ep);
+
     // ==========================================================
     // Запрашиваем свой PID у Rootserver'а
     int my_pid = sys_getpid(root_ep);
@@ -2871,7 +3441,7 @@ int main(int argc, char *argv[]) {
                 int probe_status = sys_wifi_status();
                 if (probe_status != 2) { wifi_print_not_ready(console_ep, probe_status); continue; }
 
-                seL4_SetMR(0, 1); // WIFI_CMD_PROBE_STATUS
+                seL4_SetMR(0, WIFI_CMD_PROBE_STATUS);
                 seL4_SetMR(1, 0); // "-l" не поддерживается этой командой (нет протокольной активности, нечего скрывать/показывать) — но MR1 обязателен: wifi_driver безусловно читает его как бит подробности для ЛЮБОЙ команды.
                 seL4_Call(wifi_ep, seL4_MessageInfo_new(0, 0, 0, 2));
                 seL4_Word status   = seL4_GetMR(0);
@@ -2895,9 +3465,12 @@ int main(int argc, char *argv[]) {
                 static const char *WIFI_USAGE =
                     "Usage: wifi start|stop|restart [-l]\n"
                     "       wifi scan [-l]\n"
-                    "       wifi connect <ssid> [password] [-l] [&&save]\n"
+                    "       wifi connect <ssid> [password] [-o] [-l] [&&save]\n"
+                    "       wifi disconnect [-t]\n"
                     "       wifi clean [all] [-l]\n"
-                    "       wifi status\n";
+                    "       wifi status\n"
+                    "  -o — сеть БЕЗ пароля (трафик не шифруется)\n"
+                    "  -t — проверка: разорвать связь и дать драйверу вернуть её сам\n";
                 if (!arg) { sys_puts(console_ep, WIFI_USAGE); continue; }
                 char *cursor = arg;
                 char *subcmd = next_token(&cursor);
@@ -2993,7 +3566,7 @@ int main(int argc, char *argv[]) {
                     sys_puts(console_ep, "Scanning (");
                     sys_puts(console_ep, band == 0 ? "2.4+5GHz" : (band == 2 ? "2.4GHz only" : "5GHz only"));
                     sys_puts(console_ep, ", up to ~"); sys_putdec(timeout_s); sys_puts(console_ep, "s)...\n");
-                    seL4_SetMR(0, 3); // WIFI_CMD_SCAN (см. wifi_driver.cpp)
+                    seL4_SetMR(0, WIFI_CMD_SCAN);
                     seL4_SetMR(1, verbose ? 1 : 0); // "-l" — подробный лог самого драйвера на время этой команды
                     seL4_SetMR(2, timeout_s);       // "-t" — сколько секунд слушать результаты
                     seL4_SetMR(3, band);             // "-f" — 0=оба диапазона, 2=только 2.4ГГц, 5=только 5ГГц
@@ -3007,20 +3580,33 @@ int main(int argc, char *argv[]) {
                     }
                 }
 
-                // --- connect <ssid> [password] [-l] [&&save]: как раньше,
-                // плюс необязательный пароль (если сеть уже "знакома" — см.
-                // /wifi/pqw.txt) и необязательное сохранение в знакомые.
+                // --- connect <ssid> [password] [-o] [-l] [&&save]: пароль
+                // необязателен (сеть может быть "знакомой" — см.
+                // PATH_WIFI_PQW), "&&save" запоминает её, "-o" — сеть без
+                // пароля. Сама отправка команды драйверу — в
+                // wifi_send_connect() выше, общей с автозапуском.
                 else if (my_strcmp(subcmd, "connect") == 0) {
                     char *ssid = next_token(&cursor);
                     if (!ssid) { sys_puts(console_ep, WIFI_USAGE); continue; }
                     char *pass = nullptr;
                     bool verbose = false;
                     bool do_save = false;
+                    bool open_net = false; // "-o": сеть без пароля
                     char *tok;
                     while ((tok = next_token(&cursor)) != nullptr) {
                         if (my_strcmp(tok, "-l") == 0) verbose = true;
                         else if (my_strcmp(tok, "&&save") == 0) do_save = true;
+                        else if (my_strcmp(tok, "-o") == 0) open_net = true;
                         else if (!pass) pass = tok;
+                    }
+                    // Открытая сеть требует ЯВНОГО флага, а не просто
+                    // отсутствия пароля: "wifi connect <ssid>" уже значит
+                    // "возьми сохранённый пароль", и молча понимать это как
+                    // "входи без шифрования" означало бы, что опечатка в
+                    // имени сети пускает трафик в открытую.
+                    if (open_net && pass) {
+                        sys_puts(console_ep, "\"-o\" (сеть без пароля) и пароль вместе не имеют смысла — выберите одно.\n");
+                        continue;
                     }
 
                     if (wifi_ep == 0) { sys_puts(console_ep, "Wi-Fi driver endpoint is unavailable (RPI4_ENABLE_WIFI=false?).\n"); continue; }
@@ -3029,63 +3615,102 @@ int main(int argc, char *argv[]) {
 
                     wifi_pqw_ensure_file(console_ep, blk_ep, verbose);
 
-                    char known_pass[64];
-                    if (!pass) {
-                        if (!wifi_pqw_read_all(blk_ep, g_pqw_old, sizeof(g_pqw_old)) ||
-                            !wifi_pqw_find(g_pqw_old, ssid, known_pass, sizeof(known_pass))) {
+                    char secret[64];
+                    int  secret_len = 0;
+                    bool secret_is_pmk = false;
+                    bool stored_was_password = false; // в файле старая запись с паролем
+                    if (open_net) {
+                        secret_len = 0;
+                        if (do_save) {
+                            sys_puts(console_ep, "Сеть без пароля — сохранять нечего, \"&&save\" пропущен.\n");
+                            do_save = false;
+                        }
+                    } else if (pass) {
+                        secret_len = my_strlcpy(secret, pass, (int)sizeof(secret));
+                    } else {
+                        int r = wifi_pqw_lookup(blk_ep, ssid, secret, &secret_len);
+                        if (r == 0) {
                             sys_puts(console_ep, "Unknown network — provide a password: wifi connect <ssid> <password>\n");
                             continue;
                         }
-                        pass = known_pass;
-                        if (verbose) sys_puts(console_ep, "[WIFI][PQW] using saved password for known network.\n");
-                    }
-
-                    // Сохраняем В ФАЙЛ СРАЗУ по факту запроса "&&save", не
-                    // дожидаясь результата подключения — пароль, который ввёл
-                    // пользователь, стоит запомнить независимо от того, окажется
-                    // ли ТЕКУЩАЯ попытка join неудачной по другой причине (AP
-                    // временно недоступна и т.п.), иначе "&&save" пришлось бы
-                    // повторять при каждой попытке до первого успеха.
-                    if (do_save) {
-                        if (wifi_pqw_read_all(blk_ep, g_pqw_old, sizeof(g_pqw_old))) {
-                            wifi_pqw_rewrite(console_ep, blk_ep, g_pqw_old, /*mode=*/0, ssid, pass, verbose);
+                        secret_is_pmk = (r == 2);
+                        stored_was_password = (r == 1);
+                        if (verbose) {
+                            sys_puts(console_ep, secret_is_pmk
+                                ? "[WIFI][PQW] вход по сохранённому ключу (PMK) знакомой сети.\n"
+                                : "[WIFI][PQW] в знакомых сетях ещё запись с паролем — заменю ключом после успеха.\n");
                         }
                     }
 
-                    uint32_t ssid_len = 0; while (ssid[ssid_len] && ssid_len < 32) ssid_len++;
-                    uint32_t pass_len = 0; while (pass[pass_len] && pass_len < 63) pass_len++;
+                    uint8_t got_pmk[WIFI_PMK_BYTES];
+                    bool got_pmk_valid = false;
+                    seL4_Word conn_res = wifi_send_connect(console_ep, wifi_ep, ssid, secret, secret_len,
+                                                           secret_is_pmk, verbose, got_pmk, &got_pmk_valid);
 
-                    *(uint32_t*)(shm + WIFI_SHM_SSID_LEN_OFFSET) = ssid_len;
-                    for (uint32_t i = 0; i < 32; i++) (shm + WIFI_SHM_SSID_OFFSET)[i] = (i < ssid_len) ? ssid[i] : '\0';
-                    *(uint32_t*)(shm + WIFI_SHM_PASS_LEN_OFFSET) = pass_len;
-                    for (uint32_t i = 0; i < 64; i++) (shm + WIFI_SHM_PASS_OFFSET)[i] = (i < pass_len) ? pass[i] : '\0';
+                    // Сохраняем ПОСЛЕ звонка: PMK считает драйвер, он же его и
+                    // возвращает. Семантика "&&save" сохранена прежняя — он
+                    // запоминает сеть ДАЖЕ при неудачном входе, потому что PMK
+                    // зависит только от пароля и имени сети, а не от исхода
+                    // попытки (иначе "&&save" приходилось бы повторять до
+                    // первого успеха).
+                    // Автоматическая ЗАМЕНА старой парольной записи — наоборот,
+                    // только по успеху: пароль с карты убираем, когда ключ
+                    // доказал, что работает.
+                    bool want_store = do_save || (stored_was_password && conn_res == 0);
+                    if (got_pmk_valid && want_store) {
+                        bool stored = wifi_pqw_store_pmk(console_ep, blk_ep, ssid, got_pmk, verbose);
+                        if (stored && stored_was_password && !do_save) {
+                            sys_puts(console_ep, "[WIFI][PQW] пароль этой сети на карте заменён ключом (PMK).\n");
+                        }
+                    }
+                    for (int i = 0; i < (int)sizeof(secret); i++) secret[i] = 0;
+                    for (int i = 0; i < WIFI_PMK_BYTES; i++) got_pmk[i] = 0;
 
-                    sys_puts(console_ep, "Connecting to \""); sys_puts(console_ep, ssid);
-                    sys_puts(console_ep, "\" (WPA2-PSK) — this can take up to ~15s while firmware completes the 4-way handshake...\n");
+                }
 
-                    seL4_SetMR(0, 2); // WIFI_CMD_CONNECT
-                    seL4_SetMR(1, verbose ? 1 : 0); // "-l" — подробный лог самого драйвера на время этой команды
-                    seL4_Call(wifi_ep, seL4_MessageInfo_new(0, 0, 0, 2));
-                    seL4_Word result = seL4_GetMR(0);
-                    seL4_Word reason = seL4_GetMR(1);
+                // --- disconnect: уйти из сети, НЕ убивая драйвер (в отличие
+                // от `wifi stop`, который гасит весь процесс). Заодно
+                // выключает авто-переподключение — иначе драйвер вернул бы
+                // нас в ту же сеть через пару секунд, и команда выглядела
+                // бы как не работающая.
+                else if (my_strcmp(subcmd, "disconnect") == 0) {
+                    if (wifi_ep == 0) { sys_puts(console_ep, "Wi-Fi driver endpoint is unavailable (RPI4_ENABLE_WIFI=false?).\n"); continue; }
+                    int st = sys_wifi_status();
+                    if (st != 2) { wifi_print_not_ready(console_ep, st); continue; }
 
-                    // Фаза 5.3 (least-privilege): пароль в SHM нужен был только
-                    // на время этого (синхронного) вызова — wifi_driver уже
-                    // вернулся, дальше он ему не нужен. Раньше зануление делал
-                    // сам wifi_driver (Фаза 5.1), но теперь у него read-only
-                    // доступ к control-plane странице (main.cpp,
-                    // shm_page_readonly_for_role) — эту запись выполняет shell,
-                    // у которого и так RW здесь (он же пароль сюда и положил).
-                    for (uint32_t i = 0; i < 64; i++) (shm + WIFI_SHM_PASS_OFFSET)[i] = 0;
-                    *(uint32_t*)(shm + WIFI_SHM_PASS_LEN_OFFSET) = 0;
+                    // "-t" — проверочный режим: разорвать ассоциацию, но НЕ
+                    // выключать авто-переподключение и НЕ трогать link-state
+                    // руками. Так проверяется обнаружение разрыва и
+                    // самовосстановление, не выключая точку доступа — через
+                    // неё идёт та же консоль, в которую мы это читаем.
+                    bool test_mode = false;
+                    char *dtok;
+                    while ((dtok = next_token(&cursor)) != nullptr) if (my_strcmp(dtok, "-t") == 0) test_mode = true;
 
-                    if (result == 0) {
-                        sys_puts(console_ep, "Connected!\n");
-                        my_strlcpy(g_wifi_current_ssid, ssid, sizeof(g_wifi_current_ssid));
+                    // Подсказку печатаем ДО звонка: драйвер начинает писать в
+                    // ту же консоль сразу, и напечатанная после она приходила
+                    // вперемешку с его строками — ровно то, ради читаемости
+                    // чего она и существует (проверено на железе).
+                    if (test_mode) {
+                        sys_puts(console_ep, "Проверка: рву ассоциацию, link-state не трогаю. Дальше ожидается:\n");
+                        sys_puts(console_ep, "  [WIFI] линк опущен -> [NET] Wi-Fi link down -> попытка 1 ->\n");
+                        sys_puts(console_ep, "  [WIFI] связь восстановлена сама -> [NET] link up reason=8 -> DHCP.\n");
+                    }
+                    seL4_SetMR(0, WIFI_CMD_DISCONNECT);
+                    seL4_SetMR(1, 0);
+                    seL4_SetMR(2, test_mode ? 1 : 0); // ПРИСЫЛАЕМ ВСЕГДА, см. обработчик в wifi_driver.cpp
+                    seL4_Call(wifi_ep, seL4_MessageInfo_new(0, 0, 0, 3));
+                    seL4_Word res = seL4_GetMR(0);
+                    if (res == 0 && test_mode) {
+                        // ничего не печатаем: подсказка уже выше, а дальше
+                        // говорит сам драйвер
+                    } else if (res == 0) {
+                        sys_puts(console_ep, "Disconnected. Авто-переподключение выключено до следующего 'wifi connect'.\n");
+                        g_wifi_current_ssid[0] = '\0';
+                    } else if (res == 1) {
+                        sys_puts(console_ep, "Не подключены — разрывать нечего (авто-переподключение всё равно выключено).\n");
                     } else {
-                        sys_puts(console_ep, "Connect FAILED (code "); sys_putdec(result);
-                        sys_puts(console_ep, ", reason "); sys_putdec(reason);
-                        sys_puts(console_ep, ") — see driver log above for details.\n");
+                        sys_puts(console_ep, "Прошивка не приняла команду разрыва (см. лог драйвера выше).\n");
                     }
                 }
 
@@ -3127,7 +3752,7 @@ int main(int argc, char *argv[]) {
 
                     // Низкоуровневый bring-up (как wifiprobe) — тот же запрос,
                     // плюс счётчик heartbeat-тиков (см. wifi_driver.cpp).
-                    seL4_SetMR(0, 1); // WIFI_CMD_PROBE_STATUS
+                    seL4_SetMR(0, WIFI_CMD_PROBE_STATUS);
                     seL4_SetMR(1, 0);
                     seL4_Call(wifi_ep, seL4_MessageInfo_new(0, 0, 0, 2));
                     seL4_Word probe_ok = seL4_GetMR(0);
@@ -3152,6 +3777,64 @@ int main(int argc, char *argv[]) {
                         sys_puts(console_ep, "\n  MAC:        ");
                         print_mac(console_ep, (const uint8_t*)(shm + WIFI_SHM_MAC_OFFSET));
                         sys_puts(console_ep, "\n");
+                    }
+
+                    // Качество связи и состояние автомата — отдельной
+                    // командой: она делает РЕАЛЬНЫЕ обращения к прошивке,
+                    // поэтому WIFI_CMD_PROBE_STATUS выше обязан оставаться
+                    // мгновенным (см. platform.h). При опущенном линке
+                    // драйвер отвечает сразу, прошивку не трогая.
+                    seL4_SetMR(0, WIFI_CMD_LINK_INFO);
+                    seL4_SetMR(1, 0);
+                    seL4_Call(wifi_ep, seL4_MessageInfo_new(0, 0, 0, 2));
+                    seL4_Word li_status    = seL4_GetMR(0);
+                    int32_t   rssi         = (int32_t)(uint32_t)seL4_GetMR(1);
+                    uint32_t  bssid_lo     = (uint32_t)seL4_GetMR(2);
+                    uint32_t  bssid_hi     = (uint32_t)seL4_GetMR(3);
+                    uint32_t  channel      = (uint32_t)seL4_GetMR(4);
+                    seL4_Word arc_mode     = seL4_GetMR(5);
+                    seL4_Word arc_attempts = seL4_GetMR(6);
+                    seL4_Word arc_restored = seL4_GetMR(7);
+                    uint32_t  li_valid     = (uint32_t)seL4_GetMR(8);
+
+                    if (li_status == 0) {
+                        if ((li_valid & 1u) == 0) {
+                            // Прошивка ответила не на все три запроса. Молчать
+                            // тут нельзя: отсутствие строки читается как "ноль
+                            // dBm", а это сильный сигнал, не отсутствующий.
+                            sys_puts(console_ep, "  Signal:     нет данных (прошивка отказала на запросе RSSI)\n");
+                        }
+                        if (li_valid & 1u) {
+                            sys_puts(console_ep, "  Signal:     ");
+                            if (rssi < 0) { sys_puts(console_ep, "-"); sys_putdec((seL4_Word)(uint32_t)(-rssi)); }
+                            else          { sys_putdec((seL4_Word)(uint32_t)rssi); }
+                            sys_puts(console_ep, " dBm\n");
+                        }
+                        if (li_valid & 2u) {
+                            uint8_t ap[6] = {
+                                (uint8_t)(bssid_lo & 0xFF), (uint8_t)((bssid_lo >> 8) & 0xFF),
+                                (uint8_t)((bssid_lo >> 16) & 0xFF), (uint8_t)((bssid_lo >> 24) & 0xFF),
+                                (uint8_t)(bssid_hi & 0xFF), (uint8_t)((bssid_hi >> 8) & 0xFF) };
+                            sys_puts(console_ep, "  AP (BSSID): ");
+                            print_mac(console_ep, ap);
+                            sys_puts(console_ep, "\n");
+                        }
+                        if (li_valid & 4u) {
+                            sys_puts(console_ep, "  Channel:    "); sys_putdec(channel); sys_puts(console_ep, "\n");
+                        }
+                    } else if (li_status == 2) {
+                        sys_puts(console_ep, "  Signal:     прошивка не ответила на запрос качества связи\n");
+                    }
+
+                    sys_puts(console_ep, "  Auto-reconnect: ");
+                    if (arc_mode == 0)      sys_puts(console_ep, "выключено ('wifi disconnect') — вернёт только 'wifi connect'\n");
+                    else if (arc_mode == 2) sys_puts(console_ep, "включено, но успешных подключений ещё не было — восстанавливать нечего\n");
+                    else                    sys_puts(console_ep, "включено — связь вернётся сама\n");
+                    if (arc_attempts != 0) {
+                        sys_puts(console_ep, "    попыток в текущей серии: "); sys_putdec(arc_attempts); sys_puts(console_ep, "\n");
+                    }
+                    if (arc_restored != 0) {
+                        sys_puts(console_ep, "    связь восстановлена сама, раз: "); sys_putdec(arc_restored); sys_puts(console_ep, "\n");
                     }
                     sys_puts(console_ep, "  (IP/DHCP/ping-статистика — см. 'netstat')\n");
                 }
@@ -3238,8 +3921,21 @@ int main(int argc, char *argv[]) {
             }
 
             else if (my_strcmp(cmd_ptr, "exec") == 0) {
-                if (!arg) { sys_puts(console_ep, "Usage: exec <filename> [args] [&]\n"); continue; }
-                
+                if (!arg) { sys_puts(console_ep, "Usage: exec [-s] <filename> [args] [&]\n"); continue; }
+
+                // Шаг 5 модели доступа: "-s" просит выдать ребёнку капу ФС
+                // с битом СЕКРЕТНЫХ ПОДДЕРЕВЬЕВ. Решает root и только для
+                // привилегированного звонящего — здесь мы лишь передаём
+                // просьбу. Флаг снимаем со строки, чтобы он не уехал
+                // программе как аргумент.
+                bool want_secret = false;
+                if (arg[0] == '-' && arg[1] == 's' && (arg[2] == ' ' || arg[2] == '\0')) {
+                    want_secret = true;
+                    arg += 2;
+                    while (*arg == ' ') arg++;
+                    if (*arg == '\0') { sys_puts(console_ep, "Usage: exec [-s] <filename> [args] [&]\n"); continue; }
+                }
+
                 bool run_in_background = false;
                 
                 // Проверяем, есть ли '&' в конце строки
@@ -3267,7 +3963,8 @@ int main(int argc, char *argv[]) {
                     seL4_SetMR(i + 1, name_ptr[i]);
                 }
 
-                seL4_MessageInfo_t msg = seL4_MessageInfo_new(0, 0, 0, 25);
+                seL4_SetMR(25, want_secret ? 1u : 0u); // шаг 5, см. выше
+                seL4_MessageInfo_t msg = seL4_MessageInfo_new(0, 0, 0, 26);
                 seL4_Call(root_ep, msg);
                 
                 int pid = (int)seL4_GetMR(0);
@@ -3380,6 +4077,303 @@ int main(int argc, char *argv[]) {
                 sys_puts(console_ep, "\n");
             }
 
+            // === users — пользователи (шаг 3 модели доступа) ===
+            // Пароли здесь НЕ считаются и НЕ хранятся: шелл отдаёт введённое
+            // root'у и получает только "да/нет". Содержимое /etc/users шелл
+            // не читает вовсе — иначе ограниченный пользователь унёс бы
+            // хеши и перебирал их офлайн.
+            else if (my_strcmp(cmd_ptr, "users") == 0) {
+                static const char *USERS_USAGE =
+                    "Usage: users                       — список пользователей\n"
+                    "       users add <имя> <уровень>   — создать (пароль спросится дважды)\n"
+                    "       users <имя>                 — войти под пользователем\n"
+                    "  уровень: 0 нет доступа к диску, 1 чтение-запись в своей папке,\n"
+                    "           2 своя папка + чтение /root, 3 полные полномочия\n";
+                char *cursor = arg;
+                char *a1 = arg ? next_token(&cursor) : nullptr;
+
+                if (!a1) {
+                    vfs_lock();
+                    seL4_SetMR(0, SYS_USER_LIST);
+                    seL4_Call(root_ep, seL4_MessageInfo_new(0, 0, 0, 1));
+                    int cnt = (int)seL4_GetMR(0);
+                    char list[1024];
+                    my_strlcpy(list, shm_base, (int)sizeof(list));
+                    vfs_unlock();
+                    if (cnt <= 0) {
+                        sys_puts(console_ep, "Пользователей нет. Это первое включение — задайте пароль root:\n");
+                        sys_puts(console_ep, "  users add root 3\n");
+                    } else {
+                        sys_puts(console_ep, "Пользователи (имя уровень):\n");
+                        sys_puts(console_ep, list);
+                    }
+                }
+                else if (my_strcmp(a1, "add") == 0) {
+                    char *name = next_token(&cursor);
+                    char *lvl_s = next_token(&cursor);
+                    if (!name || !lvl_s) { sys_puts(console_ep, USERS_USAGE); continue; }
+                    int level = simple_atoi(lvl_s);
+                    if (level < 0 || level > 3) { sys_puts(console_ep, "users: уровень от 0 до 3.\n"); continue; }
+                    int nlen = (int)my_strlen(name);
+                    if (nlen == 0 || nlen > 23) { sys_puts(console_ep, "users: имя до 23 символов.\n"); continue; }
+
+                    char p1[65], p2[65];
+                    if (read_password(console_ep, "Пароль: ", p1, (int)sizeof(p1)) <= 0) {
+                        sys_puts(console_ep, "users: ввод отменён, пользователь не создан.\n"); continue;
+                    }
+                    if (read_password(console_ep, "Повторите: ", p2, (int)sizeof(p2)) < 0) {
+                        for (int i = 0; i < (int)sizeof(p1); i++) p1[i] = 0;
+                        sys_puts(console_ep, "users: ввод отменён, пользователь не создан.\n"); continue;
+                    }
+                    bool same = (my_strcmp(p1, p2) == 0);
+                    for (int i = 0; i < (int)sizeof(p2); i++) p2[i] = 0;
+                    if (!same) {
+                        for (int i = 0; i < (int)sizeof(p1); i++) p1[i] = 0;
+                        sys_puts(console_ep, "users: пароли не совпали, пользователь не создан.\n"); continue;
+                    }
+                    int plen = (int)my_strlen(p1);
+                    seL4_SetMR(0, SYS_USER_ADD);
+                    seL4_SetMR(1, (seL4_Word)level);
+                    seL4_SetMR(2, (seL4_Word)nlen);
+                    seL4_SetMR(3, (seL4_Word)plen);
+                    for (int i = 0; i < nlen; i++) seL4_SetMR(4 + i, (seL4_Word)(uint8_t)name[i]);
+                    for (int i = 0; i < plen; i++) seL4_SetMR(4 + nlen + i, (seL4_Word)(uint8_t)p1[i]);
+                    seL4_Call(root_ep, seL4_MessageInfo_new(0, 0, 0, (seL4_Word)(4 + nlen + plen)));
+                    int rc = (int)(int32_t)seL4_GetMR(0);
+                    // Пароль из своей памяти убираем СРАЗУ после отправки.
+                    for (int i = 0; i < (int)sizeof(p1); i++) p1[i] = 0;
+                    if (rc < 0) {
+                        if (rc == -1) sys_puts(console_ep, "users: отказано — этот шелл не привилегирован.\n");
+                        else if (rc == -3) sys_puts(console_ep, "users: такое имя уже есть.\n");
+                        else if (rc == -5) sys_puts(console_ep, "users: /etc/users не записался.\n");
+                        else sys_puts(console_ep, "users: неверные параметры.\n");
+                        continue;
+                    }
+                    sys_puts(console_ep, "Пользователь создан, номер "); sys_putdec((seL4_Word)rc); sys_puts(console_ep, ".\n");
+
+                    // Домашняя директория и НАЧАЛЬНЫЙ НАБОР ПРАВИЛ по уровню.
+                    // Уровень — значение по умолчанию, а истина — правила:
+                    // дальше их правят через `access set`, и уровень на них
+                    // уже не влияет (см. замысел, "два источника правды").
+                    char home[128];
+                    my_strcpy(home, "/home/");
+                    my_strlcpy(home + 6, name, (int)sizeof(home) - 6);
+                    vfs_syscall(117, blk_ep, (char*)"/home");  // SYS_MKDIR, может уже существовать
+                    vfs_syscall(117, blk_ep, home);
+                    if (level == 0) {
+                        sys_puts(console_ep, "Уровень 0: правил не создано — доступа к диску нет вовсе.\n");
+                    } else if (level == 1) {
+                        acl_upsert(console_ep, blk_ep, name, home, "rw", false);
+                    } else if (level == 2) {
+                        acl_upsert(console_ep, blk_ep, name, home, "rwx", false);
+                        acl_upsert(console_ep, blk_ep, name, (char*)"/root", "r", false);
+                    } else {
+                        acl_upsert(console_ep, blk_ep, name, (char*)"/", "rwx", false);
+                    }
+                    seL4_SetMR(0, SYS_RELOAD_ACL);
+                    seL4_Call(root_ep, seL4_MessageInfo_new(0, 0, 0, 1));
+                    sys_puts(console_ep, "Домашняя директория: "); sys_puts(console_ep, home);
+                    sys_puts(console_ep, "\nПравила по уровню записаны в /etc/acl (смотреть: access list).\n");
+                }
+                else {
+                    // users <имя> — вход
+                    int nlen = (int)my_strlen(a1);
+                    if (nlen == 0 || nlen > 23) { sys_puts(console_ep, USERS_USAGE); continue; }
+                    char pw[65];
+                    if (read_password(console_ep, "Пароль: ", pw, (int)sizeof(pw)) < 0) {
+                        sys_puts(console_ep, "users: ввод отменён.\n"); continue;
+                    }
+                    int plen = (int)my_strlen(pw);
+                    seL4_SetMR(0, SYS_USER_SWITCH);
+                    seL4_SetMR(1, (seL4_Word)nlen);
+                    seL4_SetMR(2, (seL4_Word)plen);
+                    for (int i = 0; i < nlen; i++) seL4_SetMR(3 + i, (seL4_Word)(uint8_t)a1[i]);
+                    for (int i = 0; i < plen; i++) seL4_SetMR(3 + nlen + i, (seL4_Word)(uint8_t)pw[i]);
+                    seL4_Call(root_ep, seL4_MessageInfo_new(0, 0, 0, (seL4_Word)(3 + nlen + plen)));
+                    int rc = (int)(int32_t)seL4_GetMR(0);
+                    seL4_Word level = seL4_GetMR(1);
+                    for (int i = 0; i < (int)sizeof(pw); i++) pw[i] = 0;
+                    if (rc == 0) {
+                        sys_puts(console_ep, "Вы вошли как "); sys_puts(console_ep, a1);
+                        sys_puts(console_ep, ", уровень "); sys_putdec(level); sys_puts(console_ep, ".\n");
+                        // Переходим в домашнюю директорию: оставаться в чужой,
+                        // куда теперь нет прав, значит получать отказ на
+                        // каждую команду без видимой причины.
+                        if (level >= 3) my_strcpy(current_working_dir, "/root");
+                        else {
+                            my_strcpy(current_working_dir, "/home/");
+                            my_strlcpy(current_working_dir + 6, a1, CWD_SIZE - 6);
+                        }
+                        vfs_syscall(118, blk_ep, current_working_dir); // SYS_CD, чтобы сервер знал тоже
+                        show_fs_policy(console_ep, root_ep, my_pid);
+                    }
+                    else if (rc == -1) sys_puts(console_ep, "users: такого пользователя нет.\n");
+                    else if (rc == -2) sys_puts(console_ep, "users: неверный пароль.\n");
+                    else if (rc == -3) sys_puts(console_ep, "users: у этой записи нет пароля — вход закрыт.\n");
+                    else sys_puts(console_ep, "users: войти не удалось (страница политики недоступна?).\n");
+                }
+            }
+
+            // === access — инструмент выдачи прав на файлы и папки ===
+            // Шаг 2 модели доступа. ИСТИНА — ФАЙЛ /etc/acl: команда правит
+            // его и просит root перечитать, поэтому правило и действует
+            // сразу, и переживает перезагрузку. Таблицу в странице никто
+            // руками не правит — иначе появился бы второй источник правды.
+            else if (my_strcmp(cmd_ptr, "access") == 0) {
+                static const char *ACCESS_USAGE =
+                    "Usage: access                               — права текущего шелла\n"
+                    "       access list                          — показать /etc/acl\n"
+                    "       access set <субъект> <путь> <права>  — правило в /etc/acl\n"
+                    "       access del <субъект> <путь>          — убрать правило\n"
+                    "       access reload                        — перечитать /etc/acl\n"
+                    "       access secret <путь>                 — объявить поддерево секретным\n"
+                    "       access unsecret <путь>               — снять секретность\n"
+                    "       access pid <pid> <права> [путь]      — правило на ПРОЦЕСС (мимо файла)\n"
+                    "       access under <pid> <номер> [p] [предел_КБ] — процесс под модель\n"
+                    "       access free <pid>                    — снять процесс с модели\n"
+                    "  субъект: имя пользователя из /etc/users либо pid:<число>\n"
+                    "  права: буквы rwx либо \"-\" (ничего). Путь \"/\" — весь том.\n"
+                    "  Правила нет = ДОСТУПА НЕТ: его выдают явно, а не отбирают.\n";
+                char *cursor = arg;
+                char *a1 = arg ? next_token(&cursor) : nullptr;
+
+                if (!a1) {
+                    show_fs_policy(console_ep, root_ep, my_pid);
+                }
+                else if (my_strcmp(a1, "list") == 0) {
+                    char aclpath[256];
+                    build_absolute_path(aclpath, PATH_ACL, (int)sizeof(aclpath));
+                    if (vfs_syscall(114, blk_ep, aclpath) != 0) {
+                        sys_puts(console_ep, "access: /etc/acl нет — правил доступа нет вовсе.\n");
+                    } else {
+                        my_strlcpy(g_pqw_old, shm_base + VFS_PAYLOAD_OFFSET, (int)sizeof(g_pqw_old));
+                        sys_puts(console_ep, g_pqw_old);
+                        if (g_pqw_old[0] != '\0') sys_puts(console_ep, "\n");
+                    }
+                }
+                else if (my_strcmp(a1, "reload") == 0) {
+                    seL4_SetMR(0, SYS_RELOAD_ACL);
+                    seL4_Call(root_ep, seL4_MessageInfo_new(0, 0, 0, 1));
+                    int n = (int)(int32_t)seL4_GetMR(0);
+                    if (n >= 0) { sys_puts(console_ep, "Правил загружено: "); sys_putdec((seL4_Word)n); sys_puts(console_ep, "\n"); }
+                    else sys_puts(console_ep, "access: перечитать не удалось (нет прав либо страницы политики).\n");
+                }
+                else if (my_strcmp(a1, "secret") == 0 || my_strcmp(a1, "unsecret") == 0) {
+                    // Шаг 5: объявить поддерево секретным. Это НЕ выдача
+                    // прав: строка в /etc/acl лишь говорит "сюда нельзя
+                    // никому без отдельной капы" (её даёт `exec -s`).
+                    bool off = (a1[0] == 'u');
+                    char *path = next_token(&cursor);
+                    if (!path) { sys_puts(console_ep, ACCESS_USAGE); continue; }
+                    if (path[0] == '/' && path[1] == '\0') {
+                        sys_puts(console_ep, "access: секретным нельзя объявить весь том — это запрёт систему целиком.\n");
+                        continue;
+                    }
+                    int rc_acl = 0;
+                    if (!acl_upsert_rc(console_ep, blk_ep, "secret", path, "-", off, &rc_acl)) {
+                        if (rc_acl == VFS_ERR_ACCESS) sys_puts(console_ep, "access: отказано — правка /etc/acl требует прав на запись в /etc.\n");
+                        else sys_puts(console_ep, "access: не удалось записать /etc/acl\n");
+                        continue;
+                    }
+                    seL4_SetMR(0, SYS_RELOAD_ACL);
+                    seL4_Call(root_ep, seL4_MessageInfo_new(0, 0, 0, 1));
+                    sys_puts(console_ep, off ? "Поддерево больше не секретное.\n"
+                                             : "Поддерево объявлено секретным: доступ только процессам, запущенным через 'exec -s'.\n");
+                }
+                else if (my_strcmp(a1, "set") == 0 || my_strcmp(a1, "del") == 0) {
+                    bool removing = (a1[0] == 'd');
+                    char *subj = next_token(&cursor);
+                    char *path = next_token(&cursor);
+                    char *rights = removing ? nullptr : next_token(&cursor);
+                    if (!subj || !path || (!removing && !rights)) { sys_puts(console_ep, ACCESS_USAGE); continue; }
+                    uint8_t chk = 0;
+                    if (!removing && !fs_rights_parse(rights, &chk)) {
+                        sys_puts(console_ep, "access: в правах допустимы только r, w, x и \"-\"\n");
+                        continue;
+                    }
+                    int acl_rc = 0;
+                    if (!acl_upsert_rc(console_ep, blk_ep, subj, path, rights, removing, &acl_rc)) {
+                        // Отказ в доступе и "файл не записался" — разные вещи.
+                        // Проверено на железе: ограниченный пользователь
+                        // упирается именно в ПРАВА на /etc/acl (у него на
+                        // /etc правила нет вовсе), и сообщение про "не
+                        // записался" уводило в сторону.
+                        if (acl_rc == VFS_ERR_ACCESS) {
+                            sys_puts(console_ep, "access: отказано — правка /etc/acl требует прав на запись в /etc.\n");
+                            sys_puts(console_ep, "  Менять политику вправе только привилегированный пользователь (уровень 3).\n");
+                        } else {
+                            sys_puts(console_ep, "access: не удалось записать /etc/acl\n");
+                        }
+                        continue;
+                    }
+                    seL4_SetMR(0, SYS_RELOAD_ACL);
+                    seL4_Call(root_ep, seL4_MessageInfo_new(0, 0, 0, 1));
+                    int n = (int)(int32_t)seL4_GetMR(0);
+                    sys_puts(console_ep, removing ? "Правило убрано. " : "Правило записано. ");
+                    if (n >= 0) { sys_puts(console_ep, "Правил в силе: "); sys_putdec((seL4_Word)n); sys_puts(console_ep, "\n"); }
+                    else sys_puts(console_ep, "НО перечитать не удалось — изменение вступит в силу после перезагрузки.\n");
+                }
+                else if (my_strcmp(a1, "pid") == 0) {
+                    // Правило на процесс НЕ пишется в файл: pid живёт меньше
+                    // файла, и запись осталась бы следующему, кто займёт тот
+                    // же номер (ровно та ошибка, от которой мы уже чистим
+                    // политику на всех путях завершения процесса).
+                    char *pid_s = next_token(&cursor);
+                    char *rights = next_token(&cursor);
+                    char *path = next_token(&cursor);
+                    int target = pid_s ? simple_atoi(pid_s) : 0;
+                    uint8_t bits = 0;
+                    if (!pid_s || !rights || target <= 0 || !fs_rights_parse(rights, &bits)) { sys_puts(console_ep, ACCESS_USAGE); continue; }
+                    vfs_lock();
+                    if (path) build_absolute_path(shm_base, path, 128);
+                    seL4_SetMR(0, SYS_SET_FS_RULE);
+                    seL4_SetMR(1, (seL4_Word)FS_SUBJ_PID);
+                    seL4_SetMR(2, (seL4_Word)target);
+                    seL4_SetMR(3, (seL4_Word)bits);
+                    seL4_SetMR(4, path ? 1u : 0u);
+                    seL4_Call(root_ep, seL4_MessageInfo_new(0, 0, 0, 5));
+                    int rc = (int)(int32_t)seL4_GetMR(0);
+                    vfs_unlock();
+                    if (rc == 0) sys_puts(console_ep, "Правило на процесс добавлено (до его завершения).\n");
+                    else if (rc == -1) sys_puts(console_ep, "access: отказано — этот шелл сам ограничен и не привилегирован.\n");
+                    else if (rc == -3) sys_puts(console_ep, "access: места под правила или пути больше нет.\n");
+                    else sys_puts(console_ep, "access: неверные параметры.\n");
+                }
+                else if (my_strcmp(a1, "under") == 0 || my_strcmp(a1, "free") == 0) {
+                    bool freeing = (a1[0] == 'f');
+                    char *pid_s = next_token(&cursor);
+                    int target = pid_s ? simple_atoi(pid_s) : 0;
+                    if (target <= 0) { sys_puts(console_ep, ACCESS_USAGE); continue; }
+                    seL4_Word word = 0, quota = 0;
+                    if (!freeing) {
+                        char *user_s = next_token(&cursor);
+                        char *pflag  = next_token(&cursor);
+                        char *kb_s   = next_token(&cursor);
+                        int uid = user_s ? simple_atoi(user_s) : 0;
+                        bool privileged = (pflag && pflag[0] == 'p');
+                        // Необязательный четвёртый аргумент — предел на
+                        // процесс в КИЛОБАЙТАХ (шаг 4). Привилегированному
+                        // предел не ставится вовсе, см. драйвер.
+                        if (kb_s) quota = (seL4_Word)simple_atoi(kb_s) * 1024u;
+                        word = fs_policy_make_word(privileged, uid, 0);
+                    }
+                    seL4_SetMR(0, SYS_SET_FS_POLICY);
+                    seL4_SetMR(1, (seL4_Word)target);
+                    seL4_SetMR(2, word);
+                    seL4_SetMR(3, quota);
+                    seL4_Call(root_ep, seL4_MessageInfo_new(0, 0, 0, 4));
+                    int rc = (int)(int32_t)seL4_GetMR(0);
+                    if (rc == 0) show_fs_policy(console_ep, root_ep, target);
+                    else if (rc == -1) sys_puts(console_ep, "access: отказано — этот шелл сам ограничен и не привилегирован.\n");
+                    else sys_puts(console_ep, "access: неверные параметры либо страница политики недоступна.\n");
+                }
+                else {
+                    int target = simple_atoi(a1);
+                    if (target > 0) show_fs_policy(console_ep, root_ep, target);
+                    else sys_puts(console_ep, ACCESS_USAGE);
+                }
+            }
+
             // === КОМАНДА TOUCH (Поддержка бесконечного числа аргументов) ===
             else if (my_strcmp(cmd_ptr, "echo") == 0) {
                 if (!arg) { if (!is_piping) sys_puts(console_ep, "\n"); continue; }
@@ -3464,7 +4458,7 @@ int main(int argc, char *argv[]) {
                     seL4_Call(target_ep, msg);
                     int ret_val = seL4_GetMR(0);
                     vfs_unlock();
-                    if (ret_val != 0) {
+                    if (ret_val != 0 && !vfs_reported_access_denied(ret_val, "echo")) {
                         sys_puts(console_ep, "Failed to write to file.\n");
                     }
                 } else if (is_piping) {
@@ -3512,7 +4506,30 @@ int main(int argc, char *argv[]) {
             // теперь встроенные функции (см. run_*() выше) — не требуют
             // SYS_EXEC/спавна отдельного процесса. /sbin/tests/* НЕ сюда —
             // те остаются отдельными ELF, вызываются полным путём.
-            else if (my_strcmp(cmd_ptr, "ls") == 0) { run_ls(arg, blk_ep, usb_storage_ep, root_ep); }
+            else if (my_strcmp(cmd_ptr, "ls") == 0) {
+                // Разбор флагов до пути: "ls -lh /root", "ls -l", "ls /root".
+                // Флаги могут идти слитно ("-lh") — так их и набирают.
+                seL4_Word ls_flags = 0;
+                char *ls_path = nullptr;
+                if (arg) {
+                    char *cur = arg, *tok;
+                    while ((tok = next_token(&cur)) != nullptr) {
+                        if (tok[0] == '-' && tok[1] != '\0') {
+                            for (int i = 1; tok[i]; i++) {
+                                if (tok[i] == 'l') ls_flags |= 1u;
+                                else if (tok[i] == 'h') ls_flags |= 2u;
+                                else { sys_puts(console_ep, "ls: неизвестный флаг, поддерживаются -l и -h\n"); ls_flags = 0xFFFF; break; }
+                            }
+                            if (ls_flags == 0xFFFF) break;
+                        } else if (!ls_path) ls_path = tok;
+                    }
+                    // "-h" без "-l" сам по себе ничего не меняет: короткий
+                    // формат размеров не печатает. Включаем длинный, это
+                    // очевидно ожидаемое поведение.
+                    if (ls_flags == 2u) ls_flags = 3u;
+                }
+                if (ls_flags != 0xFFFF) run_ls(ls_path, blk_ep, usb_storage_ep, root_ep, ls_flags);
+            }
             else if (my_strcmp(cmd_ptr, "cat") == 0) { run_cat(arg, blk_ep, usb_storage_ep); }
             else if (my_strcmp(cmd_ptr, "grep") == 0) { run_grep_file(arg, blk_ep, usb_storage_ep); }
             else if (my_strcmp(cmd_ptr, "cp") == 0) { run_cp(arg, blk_ep, usb_storage_ep); }
@@ -3524,6 +4541,8 @@ int main(int argc, char *argv[]) {
             else if (my_strcmp(cmd_ptr, "kill") == 0) { run_kill(arg, root_ep); }
             else if (my_strcmp(cmd_ptr, "top") == 0) { run_top(arg, root_ep); }
             else if (my_strcmp(cmd_ptr, "df") == 0) { run_df(arg, root_ep); }
+            else if (my_strcmp(cmd_ptr, "fsck") == 0) { run_fsck(arg, blk_ep, usb_storage_ep); }
+            else if (my_strcmp(cmd_ptr, "sync") == 0) { run_sync(arg, blk_ep, usb_storage_ep); }
             else if (my_strcmp(cmd_ptr, "free") == 0) { run_free(root_ep); }
             else if (my_strcmp(cmd_ptr, "balance") == 0) { run_balance(root_ep); }
             else if (my_strcmp(cmd_ptr, "reboot") == 0) { run_reboot(root_ep); }

@@ -41,6 +41,16 @@ target_link_libraries(shell sel4 sel4runtime muslc)
 # карты теперь exFAT, src/exfat.cpp. Сам fat32.cpp/h/fat32.h не удалены (не
 # критично, см. план), просто больше нигде не используются.
 add_executable(blk_driver src/blk_driver.cpp src/exfat.cpp)
+# Исключений и RTTI в этой сборке нет и быть не может (-nostdlib, без
+# libstdc++), поэтому выключаем их явно — та же штатная настройка, что
+# уже стоит у usb_driver и gpio_driver. Без неё любой класс с
+# деструктором в exfat.cpp тянет за собой машинерию раскрутки стека:
+# ссылки на __gxx_personality_v0 и _dl_find_object, которых в
+# freestanding-окружении нет, и компоновка падает. Напоролся на это
+# ровно так, добавляя страж тега ввода-вывода (issuse.txt №63), причём
+# usb_driver собрался, а blk_driver нет — потому что флаг стоял только
+# у одного из двух потребителей exfat.cpp.
+target_compile_options(blk_driver PRIVATE "-fno-exceptions" "-fno-rtti")
 target_include_directories(blk_driver PRIVATE "${CMAKE_BINARY_DIR}/libsel4/autoconf" "${CMAKE_BINARY_DIR}/kernel/gen_config" "${CMAKE_BINARY_DIR}/libsel4/gen_config")
 target_link_options(blk_driver PRIVATE "-nostdlib" "-static")
 target_link_options(blk_driver PRIVATE "-Wl,-e,_start")
@@ -186,9 +196,30 @@ target_link_libraries(test_app sel4 sel4runtime muslc)
 # issuse.txt №62 (расследование) — префикс sbtest_ (не sb_!) — тестовые хуки
 # (см. src/tests/) специально НЕ трогали при слиянии выше, остаются
 # отдельными ELF; build_and_sign.sh раскладывает их в load_chain/RPI/sbin/tests/.
-set(PSYCH_TEST_TOOLS holdshm proxytest recovertest stresstest ctrlbytetest timedread clonetest killwindow coretest hotplugtest stalltest spawnloop orphantest logtest hashtest dirfulltest)
+# Источники разложены по ОБЛАСТЯМ (src/tests/<область>/), потому что
+# плоский список из 17 файлов уже не читался. На ИМЕНА ЦЕЛЕЙ и на
+# раскладку по карте это НЕ влияет: цели по-прежнему sbtest_<имя>, а
+# build_and_sign.sh копирует их по имени в load_chain/RPI/sbin/tests/
+# плоско. Поэтому все существующие пути вида /sbin/tests/logtest.elf,
+# ссылки в MD/COMMANDS-TESTS.md и в скриптах прогона остаются рабочими —
+# менять ничего не нужно. Включения тоже не затронуты: "h/sys_client.h"
+# резолвится через -I src (см. target_include_directories ниже), а не
+# относительно файла.
+set(PSYCH_TEST_USB     hotplugtest stalltest usbguardtest)
+set(PSYCH_TEST_STORAGE logtest hashtest dirfulltest)
+set(PSYCH_TEST_PROC    clonetest orphantest spawnloop coretest recovertest killwindow stresstest accesstest)
+set(PSYCH_TEST_IPC     holdshm proxytest)
+set(PSYCH_TEST_CONSOLE ctrlbytetest timedread)
+set(PSYCH_TEST_TOOLS "")
+foreach(area usb storage proc ipc console)
+    string(TOUPPER ${area} AREA_UP)
+    foreach(tool ${PSYCH_TEST_${AREA_UP}})
+        set(PSYCH_TEST_SRC_${tool} src/tests/${area}/${tool}.cpp)
+        list(APPEND PSYCH_TEST_TOOLS ${tool})
+    endforeach()
+endforeach()
 foreach(tool ${PSYCH_TEST_TOOLS})
-    add_executable(sbtest_${tool} src/tests/${tool}.cpp)
+    add_executable(sbtest_${tool} ${PSYCH_TEST_SRC_${tool}})
     target_include_directories(sbtest_${tool} PRIVATE src "${CMAKE_BINARY_DIR}/libsel4/autoconf" "${CMAKE_BINARY_DIR}/kernel/gen_config" "${CMAKE_BINARY_DIR}/libsel4/gen_config")
     target_link_options(sbtest_${tool} PRIVATE "-static")
     target_link_libraries(sbtest_${tool} sel4 sel4runtime muslc)

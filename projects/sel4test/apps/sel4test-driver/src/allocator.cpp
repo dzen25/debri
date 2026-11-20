@@ -7,6 +7,7 @@ PsychAllocator::PsychAllocator(seL4_BootInfo* info) {
     current_slot = info->empty.start;
     max_slot = info->empty.end;
     free_count = 0;
+    lost_slots = 0;
 }
 
 seL4_CPtr PsychAllocator::alloc_slot() {
@@ -22,7 +23,14 @@ seL4_CPtr PsychAllocator::alloc_slot() {
 }
 
 void PsychAllocator::free(seL4_Word slot) {
-    if (slot == 0 || free_count >= FREE_POOL_SIZE) return;
+    if (slot == 0) return;
+    if (free_count >= FREE_POOL_SIZE) {
+        // Пул полон — индекс потерян безвозвратно. Считаем потери, чтобы
+        // это было видно в журнале, а не проявилось много позже как
+        // "KERNEL PANIC: Out of CSlots" без объяснения причины.
+        lost_slots++;
+        return;
+    }
 
     // Защита от двойного free: если вызывающий код по ошибке освободит один и
     // тот же слот дважды, alloc_slot() иначе выдаст один CPtr двум разным
