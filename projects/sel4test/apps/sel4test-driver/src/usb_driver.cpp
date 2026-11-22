@@ -7982,6 +7982,37 @@ int main(int argc, char *argv[]) {
             freeze_notice_due = false;
             sys_puts(console_ep, "[USB] Root сбросил шину, пока драйвер не отвечал — не трогаю железо до переэнумерации.\n");
         }
+        // ОТЛОЖЕННЫЕ СООБЩЕНИЯ ПРЕДЫДУЩЕЙ КОМАНДЫ — ДО seL4_Recv(), как и
+        // уведомление о сбросе шины выше. Печать это IPC-вызов, он затирает
+        // MR0..MR3 ответом и байтами своей строки; пока блок стоял ПОСЛЕ
+        // приёма команды, он портил регистры ТЕКУЩЕГО запроса, и всё, что
+        // читается из них позже (субъект прокси в MR3, смещения), получало
+        // байт печатаемой строки. То же место исправлено в blk_driver.cpp —
+        // там это и было hw-поймано 2026-11-21, подробности в его
+        // комментарии. Срабатывало только при взведённом признаке, потому
+        // дефект и прожил с issuse.txt №61 незамеченным.
+        // Молчаливой потери данных быть не должно (см. g_exfat_log_write_lost).
+        if (g_exfat_log_write_lost) {
+            g_exfat_log_write_lost = false;
+            sys_puts(console_ep, "[USB] ВНИМАНИЕ: запись на носитель не дошла (длина файла или хвостовой\n");
+            sys_puts(console_ep, "[USB]   сектор) — часть записанных данных осталась НЕДОСТУПНОЙ. Занятые\n");
+            sys_puts(console_ep, "[USB]   ими кластеры НЕ освобождены: целостность ФС важнее. Проверьте носитель.\n");
+        }
+        // Шаг 4: предел процесса исчерпан — это НЕ заполненный диск.
+        if (g_exfat_log_quota_hit) {
+            g_exfat_log_quota_hit = false;
+            sys_puts(console_ep, "[USB] отказ в выделении места: процесс исчерпал свой предел (см. `access`/`users`).\n");
+        }
+        // Шаг 1: резерв под root — тоже отдельная причина, не "диск полон".
+        if (g_exfat_log_reserve_hit) {
+            g_exfat_log_reserve_hit = false;
+            sys_puts(console_ep, "[USB] отказ в выделении места: свободно меньше резерва под root (20% тома).\n");
+        }
+        if (g_exfat_log_dir_grow) {
+            g_exfat_log_dir_grow = false;
+            sys_puthex32(console_ep, "[USB] каталог вырос, кластеров стало = ", g_exfat_log_dir_grow_clusters);
+            if (g_exfat_log_dir_grow_chain) sys_puts(console_ep, "[USB]   каталог переведён на FAT-цепочку (вплотную было занято).\n");
+        }
         driver_state_step(USB_STEP_IDLE); // в логе watchdog'а видно, что драйвер именно простаивает
         driver_state_parked(); // см. h/driver_state.h — с этой точки root вправе нас суспендить/переносить
         seL4_MessageInfo_t info = seL4_Recv(usb_cmd_ep, &badge);
@@ -8601,31 +8632,6 @@ int main(int argc, char *argv[]) {
         driver_state_reply_held(true); // с этой точки root вправе забрать капу и ответить за нас
         seL4_CNode_SaveCaller(SELF_CNODE_SLOT, VFS_PENDING_REPLY_SLOT, 8);
 
-        // issuse.txt №61 — каталог вырос на предыдущей команде (см. ту же
-        // печать в blk_driver и объяснение, почему она здесь, а не в месте
-        // роста).
-        // Молчаливой потери данных быть не должно (см. g_exfat_log_write_lost).
-        if (g_exfat_log_write_lost) {
-            g_exfat_log_write_lost = false;
-            sys_puts(console_ep, "[USB] ВНИМАНИЕ: запись на носитель не дошла (длина файла или хвостовой\n");
-            sys_puts(console_ep, "[USB]   сектор) — часть записанных данных осталась НЕДОСТУПНОЙ. Занятые\n");
-            sys_puts(console_ep, "[USB]   ими кластеры НЕ освобождены: целостность ФС важнее. Проверьте носитель.\n");
-        }
-        // Шаг 4: предел процесса исчерпан — это НЕ заполненный диск.
-        if (g_exfat_log_quota_hit) {
-            g_exfat_log_quota_hit = false;
-            sys_puts(console_ep, "[USB] отказ в выделении места: процесс исчерпал свой предел (см. `access`/`users`).\n");
-        }
-        // Шаг 1: резерв под root — тоже отдельная причина, не "диск полон".
-        if (g_exfat_log_reserve_hit) {
-            g_exfat_log_reserve_hit = false;
-            sys_puts(console_ep, "[USB] отказ в выделении места: свободно меньше резерва под root (20% тома).\n");
-        }
-        if (g_exfat_log_dir_grow) {
-            g_exfat_log_dir_grow = false;
-            sys_puthex32(console_ep, "[USB] каталог вырос, кластеров стало = ", g_exfat_log_dir_grow_clusters);
-            if (g_exfat_log_dir_grow_chain) sys_puts(console_ep, "[USB]   каталог переведён на FAT-цепочку (вплотную было занято).\n");
-        }
 
         // ===== ШАГ 1 МОДЕЛИ ДОСТУПА: КАЛИТКА ПРАВ =====
         // Один в один как у blk_driver, логика общая (h/fs_policy.h). Стоит
@@ -8670,6 +8676,13 @@ int main(int argc, char *argv[]) {
                 usb_vfs_reply(seL4_MessageInfo_new(0, 0, 0, 1));
                 continue;
             }
+            // ШАГ 5, СЛЕД В ОБЩЕЙ ПАМЯТИ (аудит 2026-11-21) — то же, что в
+            // blk_driver.cpp, подробное объяснение там и в h/fs_policy.h:
+            // доступ разрешён, байты пойдут в ОБЩУЮ область нагрузки, а её
+            // читают прямо из памяти, минуя калитку. Метку снимает и чистит
+            // root при отдаче замка.
+            if (need.has_path && g_fs_policy != nullptr && fs_path_is_secret(g_fs_policy, g_fs_path))
+                fs_mark_secret_payload(g_fs_quota);
             exfat_set_request_privileged(privileged);
             // Предел того, кто прислал команду; привилегированному — нет.
             exfat_set_request_quota(privileged ? nullptr : fs_quota_slot(g_fs_quota, fs_subject));

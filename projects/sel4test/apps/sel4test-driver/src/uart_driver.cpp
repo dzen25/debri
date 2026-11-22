@@ -370,6 +370,13 @@ int main(int argc, char *argv[]) {
                     seL4_CNode_Delete(SELF_CNODE_SLOT, UART_PENDING_REPLY_SLOT, 8);
                     pending_reader = false;
                 }
+            } else if (sys == SYS_RX_PENDING) { // issuse.txt №1 — см. common.h
+                // Чистый запрос состояния: ни байта не потребляем, ни
+                // отложенного читателя не трогаем. Кольцо на 128 байт.
+                seL4_Word pending = (head >= tail) ? (seL4_Word)(head - tail)
+                                                   : (seL4_Word)(128 - tail + head);
+                seL4_SetMR(0, pending);
+                seL4_Reply(seL4_MessageInfo_new(0, 0, 0, 1));
             } else if (sys == 9) { // SYS_FLUSH — issuse.txt №29: честный no-op, см. комментарий в начале файла
                 seL4_Reply(seL4_MessageInfo_new(0, 0, 0, 0));
             } else if (sys == 6) { // SYS_READ
@@ -402,7 +409,11 @@ int main(int argc, char *argv[]) {
                 seL4_Reply(seL4_MessageInfo_new(0, 0, 0, 1));
             } else if (sys == SYS_BENCHMARK_FINALIZE_LOCAL) { // пара к RESET выше, см. h/common.h
                 seL4_BenchmarkFinalizeLog();
-                seL4_BenchmarkGetThreadUtilisation(self_tcb);
+                // TCB-капа драйверам больше не выдаётся (аудит 2026-11-21, см.
+                // "Copy self TCB cap" в main.cpp): она давала SetAffinity, то есть
+                // уход с ядра 0 мимо калитки PARKED/BUSY. Вернут капу — вернётся
+                // и эта строка.
+                if (self_tcb) seL4_BenchmarkGetThreadUtilisation(self_tcb);
                 seL4_Word idle_local = seL4_GetMR(4);  // BENCHMARK_IDLE_LOCALCPU_UTILISATION
                 seL4_Word total_local = seL4_GetMR(9); // BENCHMARK_TOTAL_UTILISATION
                 seL4_SetMR(0, idle_local);

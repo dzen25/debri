@@ -2869,7 +2869,11 @@ int main(int argc, char *argv[]) {
         }
         if (seL4_MessageInfo_get_length(info) >= 1 && seL4_GetMR(0) == NET_CMD_BENCHMARK_FINALIZE) {
             seL4_BenchmarkFinalizeLog();
-            seL4_BenchmarkGetThreadUtilisation(self_tcb);
+            // TCB-капа драйверам больше не выдаётся (аудит 2026-11-21, см.
+            // "Copy self TCB cap" в main.cpp): она давала SetAffinity, то есть
+            // уход с ядра 0 мимо калитки PARKED/BUSY. Вернут капу — вернётся
+            // и эта строка.
+            if (self_tcb) seL4_BenchmarkGetThreadUtilisation(self_tcb);
             seL4_Word idle_local = seL4_GetMR(4);  // BENCHMARK_IDLE_LOCALCPU_UTILISATION
             seL4_Word total_local = seL4_GetMR(9); // BENCHMARK_TOTAL_UTILISATION
             seL4_SetMR(0, idle_local);

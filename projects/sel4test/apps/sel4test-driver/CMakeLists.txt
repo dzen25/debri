@@ -206,7 +206,7 @@ target_link_libraries(test_app sel4 sel4runtime muslc)
 # резолвится через -I src (см. target_include_directories ниже), а не
 # относительно файла.
 set(PSYCH_TEST_USB     hotplugtest stalltest usbguardtest)
-set(PSYCH_TEST_STORAGE logtest hashtest dirfulltest)
+set(PSYCH_TEST_STORAGE logtest hashtest dirfulltest leaktest)
 set(PSYCH_TEST_PROC    clonetest orphantest spawnloop coretest recovertest killwindow stresstest accesstest)
 set(PSYCH_TEST_IPC     holdshm proxytest)
 set(PSYCH_TEST_CONSOLE ctrlbytetest timedread)

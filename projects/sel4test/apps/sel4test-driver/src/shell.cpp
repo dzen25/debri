@@ -2,6 +2,7 @@
 #include "h/common.h"
 #include "h/platform.h"
 #include "h/fs_policy.h" // шаг 1 модели доступа: команда access
+#include "h/help_table.h" // справка: сгенерирована из MD/COMMANDS.md
 #include <stdint.h>
 
 // Адреса для синхронизации доступа к VFS и TTY
@@ -1201,6 +1202,11 @@ static bool fetch_usb_volume_list(seL4_CPtr usb_storage_ep, UsbVolumeList &out) 
 // начать всё заново.
 // Пароль НЕ попадает ни в историю команд, ни в журнал консоли: он не
 // проходит через обычный разбор строки.
+// Имя текущего пользователя — для приглашения. До первого входа это root:
+// шелл до него работает с полными полномочиями, и показывать что-то другое
+// значило бы врать о том, от чьего имени идут команды.
+static char g_user_name[24] = "root";
+
 static int read_password(seL4_CPtr console_ep, const char *prompt, char *out, int cap) {
     sys_puts(console_ep, prompt);
     sys_flush(console_ep);
@@ -2166,14 +2172,97 @@ static void run_kill(char *arg, seL4_CPtr root_ep) {
     }
 }
 
-static void run_top(char *arg, seL4_CPtr root_ep) {
-    bool longFormat = arg && my_strcmp(arg, "-l") == 0;
-    vfs_lock();
-    seL4_SetMR(0, SYS_TOP_STATS);
-    seL4_SetMR(1, longFormat ? 1 : 0);
-    seL4_Call(root_ep, seL4_MessageInfo_new(0, 0, 0, 2));
-    sys_puts(0, shm_base);
-    vfs_unlock();
+// Сколько байт ждёт во входном буфере консоли — НИЧЕГО НЕ ПОТРЕБЛЯЕТ
+// (см. SYS_RX_PENDING в h/common.h, почему именно так, а не чтение с
+// таймаутом).
+static seL4_Word console_rx_pending(void) {
+    seL4_IPCBuffer *ipc = get_local_ipc();
+    seL4_CPtr ep = ipc->caps_or_badges[0];
+    ipc->msg[0] = SYS_RX_PENDING;
+    seL4_Call(ep, seL4_MessageInfo_new(0, 0, 0, 1));
+    return ipc->msg[0];
+}
+
+// issuse.txt №1 — ЖИВОЙ `top`.
+// ПОЧЕМУ ЭТО БЫЛО ОТЛОЖЕНО и что изменилось. Отказ был записан так:
+// "консоль общая с фоновыми логами драйверов", и это верно — драйверы
+// печатают когда хотят, и их строки влезут в середину таблицы. Решение:
+// каждый кадр ЦЕЛИКОМ перерисовывает экран (домой + очистка), поэтому
+// чужая строка портит ровно один кадр и исчезает на следующем. Это не
+// обход проблемы, а честная её цена: альтернатива — глушить драйверы на
+// время показа, что хуже (их сообщения как раз и важны).
+// ВЫХОД ЛЮБОЙ КЛАВИШЕЙ, а не Ctrl+C: управляющих сочетаний в системе нет
+// (issuse.txt №8, отдельное проектное решение), и ждать их тут нечего.
+// ИНТЕРВАЛ НАРЕЗАН: спим шагами по 100 мс и между ними смотрим, не нажали
+// ли клавишу — иначе при интервале в секунду выход ощущался бы залипшим.
+constexpr seL4_Word TOP_FOLLOW_STEP_MS = 100;
+constexpr seL4_Word TOP_FOLLOW_MIN_MS  = 200;   // чаще не имеет смысла: сбор статистики сам не бесплатный
+constexpr seL4_Word TOP_FOLLOW_MAX_MS  = 60000;
+
+static void run_top(char *arg, seL4_CPtr root_ep, seL4_CPtr timer_ep) {
+    bool longFormat = false, follow = false;
+    seL4_Word interval = 1000;
+    // Флаги в любом порядке и слитно: -l, -f, -lf, -fl, плюс необязательное
+    // число миллисекунд после -f.
+    char *cur = arg;
+    while (cur && *cur) {
+        while (*cur == ' ') cur++;
+        if (*cur != '-') break;
+        cur++;
+        while (*cur && *cur != ' ') {
+            if (*cur == 'l') longFormat = true;
+            else if (*cur == 'f') follow = true;
+            else {
+                sys_puts(0, "top: Usage: top [-l] [-f [интервал_мс]]\n");
+                return;
+            }
+            cur++;
+        }
+        while (*cur == ' ') cur++;
+        if (*cur >= '0' && *cur <= '9') {
+            seL4_Word v = 0;
+            while (*cur >= '0' && *cur <= '9') { v = v * 10 + (seL4_Word)(*cur - '0'); cur++; }
+            interval = v;
+        }
+    }
+    if (follow) {
+        if (interval < TOP_FOLLOW_MIN_MS) interval = TOP_FOLLOW_MIN_MS;
+        if (interval > TOP_FOLLOW_MAX_MS) interval = TOP_FOLLOW_MAX_MS;
+    }
+
+    while (1) {
+        if (follow) sys_puts(0, "\033[H\033[2J"); // курсор домой + очистить экран
+        vfs_lock();
+        seL4_SetMR(0, SYS_TOP_STATS);
+        seL4_SetMR(1, longFormat ? 1 : 0);
+        seL4_Call(root_ep, seL4_MessageInfo_new(0, 0, 0, 2));
+        sys_puts(0, shm_base);
+        vfs_unlock();
+        if (!follow) return;
+
+        sys_puts(0, "\n(обновление каждые ");
+        sys_putdec(interval);
+        sys_puts(0, " мс; любая клавиша — выход)\n");
+
+        bool quit = false;
+        for (seL4_Word waited = 0; waited < interval; waited += TOP_FOLLOW_STEP_MS) {
+            if (console_rx_pending() > 0) { quit = true; break; }
+            seL4_Word step = interval - waited;
+            if (step > TOP_FOLLOW_STEP_MS) step = TOP_FOLLOW_STEP_MS;
+            if (!sys_sleep(timer_ep, step)) {
+                // timer_driver отказал (все слоты сна заняты) — честно
+                // выходим, а не крутим цикл без паузы: иначе живой режим
+                // превратился бы в busy-poll по VFS-мьютексу.
+                sys_puts(0, "top: timer_driver занят, живой режим остановлен.\n");
+                return;
+            }
+        }
+        if (quit) {
+            if (console_rx_pending() > 0) sys_read_fd(0); // съедаем клавишу выхода
+            sys_puts(0, "\n");
+            return;
+        }
+    }
 }
 
 static void run_df(char *arg, seL4_CPtr root_ep) {
@@ -2578,8 +2667,10 @@ int main(int argc, char *argv[]) {
     int my_pid = sys_getpid(root_ep);
     
     while (1) {
-        char prompt[128];
-        my_strcpy(prompt, "sandbox[");
+        char prompt[160];
+        my_strcpy(prompt, "sandbox@");
+        my_strcat(prompt, g_user_name);
+        my_strcat(prompt, "[");
         
         int temp_pid = my_pid, p_idx = 0;
         char pid_buf[8];
@@ -3928,13 +4019,32 @@ int main(int argc, char *argv[]) {
                 // привилегированного звонящего — здесь мы лишь передаём
                 // просьбу. Флаг снимаем со строки, чтобы он не уехал
                 // программе как аргумент.
+                // issuse.txt №79 — `-l N` просит ребёнку уровень полномочий N.
+                // Без флага уровень САМЫЙ НИЗКИЙ: порождённый процесс по
+                // умолчанию не вправе ни управлять процессами, ни менять
+                // модель доступа. Выше своего выдать нельзя — срезает root
+                // по своей таблице, здесь это не проверяется сознательно:
+                // проверка на стороне клиента была бы украшением.
                 bool want_secret = false;
-                if (arg[0] == '-' && arg[1] == 's' && (arg[2] == ' ' || arg[2] == '\0')) {
-                    want_secret = true;
-                    arg += 2;
+                seL4_Word want_level = FS_LEVEL_MIN;
+                while (arg[0] == '-' && (arg[1] == 's' || arg[1] == 'l')) {
+                    if (arg[1] == 's' && (arg[2] == ' ' || arg[2] == '\0')) {
+                        want_secret = true;
+                        arg += 2;
+                    } else if (arg[1] == 'l') {
+                        char *p = arg + 2;
+                        while (*p == ' ') p++;
+                        if (*p < '0' || *p > '9') {
+                            sys_puts(console_ep, "Usage: exec [-s] [-l <уровень 0..3>] <filename> [args] [&]\n");
+                            want_level = FS_LEVEL_MIN; break;
+                        }
+                        want_level = (seL4_Word)(*p - '0');
+                        arg = p + 1;
+                    } else break;
                     while (*arg == ' ') arg++;
-                    if (*arg == '\0') { sys_puts(console_ep, "Usage: exec [-s] <filename> [args] [&]\n"); continue; }
+                    if (*arg == '\0') { sys_puts(console_ep, "Usage: exec [-s] [-l <уровень 0..3>] <filename> [args] [&]\n"); break; }
                 }
+                if (*arg == '\0') continue;
 
                 bool run_in_background = false;
                 
@@ -3963,8 +4073,16 @@ int main(int argc, char *argv[]) {
                     seL4_SetMR(i + 1, name_ptr[i]);
                 }
 
-                seL4_SetMR(25, want_secret ? 1u : 0u); // шаг 5, см. выше
-                seL4_MessageInfo_t msg = seL4_MessageInfo_new(0, 0, 0, 26);
+                // Флаги — в своих регистрах и ТОЛЬКО с магией: см.
+                // EXEC_FLAGS_MAGIC в common.h, там разбор ловушки "общий
+                // регистр на две разные вещи". Регистры cwd и pipe обязаны
+                // быть обнулены/выставлены явно, раз длина теперь 42.
+                for (int i = 25; i < EXEC_MR_FLAGS_MAGIC; i++) seL4_SetMR(i, 0);
+                seL4_SetMR(33, (seL4_Word)-1); // pipe_id: конвейера нет
+                seL4_SetMR(EXEC_MR_FLAGS_MAGIC, EXEC_FLAGS_MAGIC);
+                seL4_SetMR(EXEC_MR_FLAGS, want_secret ? EXEC_FLAG_SECRET : 0);
+                seL4_SetMR(EXEC_MR_LEVEL, want_level);
+                seL4_MessageInfo_t msg = seL4_MessageInfo_new(0, 0, 0, EXEC_MSG_LEN_FLAGS);
                 seL4_Call(root_ep, msg);
                 
                 int pid = (int)seL4_GetMR(0);
@@ -4084,11 +4202,14 @@ int main(int argc, char *argv[]) {
             // хеши и перебирал их офлайн.
             else if (my_strcmp(cmd_ptr, "users") == 0) {
                 static const char *USERS_USAGE =
-                    "Usage: users                       — список пользователей\n"
-                    "       users add <имя> <уровень>   — создать (пароль спросится дважды)\n"
-                    "       users <имя>                 — войти под пользователем\n"
+                    "Usage: users                        — список пользователей\n"
+                    "       users add <имя> <уровень>    — создать (пароль дважды)\n"
+                    "       users passwd                 — сменить СВОЙ пароль (нужен текущий)\n"
+                    "       users del <имя>              — удалить (нужен СВОЙ пароль)\n"
+                    "       users <имя>                  — войти под пользователем\n"
                     "  уровень: 0 нет доступа к диску, 1 чтение-запись в своей папке,\n"
-                    "           2 своя папка + чтение /root, 3 полные полномочия\n";
+                    "           2 своя папка + чтение /root, 3 полные полномочия\n"
+                    "  три неверных пароля — ввод отменяется\n";
                 char *cursor = arg;
                 char *a1 = arg ? next_token(&cursor) : nullptr;
 
@@ -4172,16 +4293,131 @@ int main(int argc, char *argv[]) {
                     }
                     seL4_SetMR(0, SYS_RELOAD_ACL);
                     seL4_Call(root_ep, seL4_MessageInfo_new(0, 0, 0, 1));
+                    int rc_reload_user = (int)(int32_t)seL4_GetMR(0);
                     sys_puts(console_ep, "Домашняя директория: "); sys_puts(console_ep, home);
-                    sys_puts(console_ep, "\nПравила по уровню записаны в /etc/acl (смотреть: access list).\n");
+                    if (rc_reload_user < 0) {
+                        sys_puts(console_ep, "\nПравила записаны в /etc/acl, но перечитать их root отказал —\n"
+                                             "  в силу они войдут после 'access reload' с уровнем 3 либо после перезагрузки.\n");
+                    } else {
+                        sys_puts(console_ep, "\nПравила по уровню записаны в /etc/acl (смотреть: access list).\n");
+                    }
+                }
+                else if (my_strcmp(a1, "del") == 0 || my_strcmp(a1, "passwd") == 0) {
+                    // Удаление пользователя и смена пароля — оба требуют
+                    // ПОВТОРНОГО ввода СВОЕГО пароля: это защита не от
+                    // чужого, а от своей же оставленной консоли. Три
+                    // неверных — ввод отменяется (как и при входе).
+                    bool deleting = (a1[0] == 'd');
+                    char *name = next_token(&cursor);
+                    // `users passwd` БЕЗ ИМЕНИ — меняет СВОЙ пароль, и это
+                    // единственный осмысленный вариант: чужой пароль менять
+                    // нельзя вовсе (решение пользователя 2026-11-22, проверку
+                    // делает root). Имя разрешаем указать, но только своё —
+                    // так команда остаётся читаемой в истории.
+                    if (!deleting && !name) name = g_user_name;
+                    if (!name) { sys_puts(console_ep, USERS_USAGE); continue; }
+                    if (!deleting && my_strcmp(name, g_user_name) != 0) {
+                        sys_puts(console_ep, "users: чужой пароль менять нельзя — его меняет только владелец.\n");
+                        sys_puts(console_ep, "  Забыл пароль: администратор удаляет пользователя и создаёт заново\n");
+                        sys_puts(console_ep, "  (users del <имя>, затем users add <имя> <уровень>).\n");
+                        continue;
+                    }
+                    int nlen = (int)my_strlen(name);
+                    if (nlen == 0 || nlen > 23) { sys_puts(console_ep, "users: имя до 23 символов.\n"); continue; }
+                    constexpr int PW_TRIES_OP = 3;
+                    int rc = -1;
+                    for (int attempt = 1; attempt <= PW_TRIES_OP; attempt++) {
+                        char own[65];
+                        // ПУСТОЙ ВВОД — ЭТО ОТМЕНА. read_password() возвращает
+                        // на пустой строке 0, а не -1 (минус только для ESC,
+                        // который через беспроводной мост не доходит вовсе),
+                        // поэтому проверять надо и ноль. Иначе Enter на
+                        // приглашении пароля уходит пустым паролем, команда
+                        // спрашивает дальше, и человек не понимает, как
+                        // выйти — ровно это и записано в MD/ACCESS.md как
+                        // "отмена пустой строкой".
+                        int own_len_in = read_password(console_ep,
+                                deleting ? "Ваш пароль: " : "Текущий пароль: ", own, (int)sizeof(own));
+                        if (own_len_in <= 0) {
+                            sys_puts(console_ep, "users: ввод отменён.\n"); rc = -9; break;
+                        }
+                        int olen = (int)my_strlen(own);
+                        char np1[65], np2[65]; int nplen = 0;
+                        if (!deleting) {
+                            if (read_password(console_ep, "Новый пароль: ", np1, (int)sizeof(np1)) <= 0 ||
+                                read_password(console_ep, "Ещё раз: ", np2, (int)sizeof(np2)) <= 0) {
+                                sys_puts(console_ep, "users: ввод отменён.\n");
+                                for (int i = 0; i < (int)sizeof(own); i++) own[i] = 0;
+                                rc = -9; break;
+                            }
+                            if (my_strcmp(np1, np2) != 0) {
+                                sys_puts(console_ep, "users: новые пароли не совпали.\n");
+                                for (int i = 0; i < (int)sizeof(own); i++) own[i] = 0;
+                                for (int i = 0; i < (int)sizeof(np1); i++) { np1[i] = 0; np2[i] = 0; }
+                                rc = -9; break;
+                            }
+                            nplen = (int)my_strlen(np1);
+                        }
+                        if (deleting) {
+                            seL4_SetMR(0, SYS_USER_DEL);
+                            seL4_SetMR(1, (seL4_Word)nlen);
+                            seL4_SetMR(2, (seL4_Word)olen);
+                            for (int i = 0; i < nlen; i++) seL4_SetMR(3 + i, (seL4_Word)(uint8_t)name[i]);
+                            for (int i = 0; i < olen; i++) seL4_SetMR(3 + nlen + i, (seL4_Word)(uint8_t)own[i]);
+                            seL4_Call(root_ep, seL4_MessageInfo_new(0, 0, 0, (seL4_Word)(3 + nlen + olen)));
+                        } else {
+                            seL4_SetMR(0, SYS_USER_PASSWD);
+                            seL4_SetMR(1, (seL4_Word)nlen);
+                            seL4_SetMR(2, (seL4_Word)olen);
+                            seL4_SetMR(3, (seL4_Word)nplen);
+                            int o = 4;
+                            for (int i = 0; i < nlen;  i++) seL4_SetMR(o + i, (seL4_Word)(uint8_t)name[i]);
+                            o += nlen;
+                            for (int i = 0; i < olen;  i++) seL4_SetMR(o + i, (seL4_Word)(uint8_t)own[i]);
+                            o += olen;
+                            for (int i = 0; i < nplen; i++) seL4_SetMR(o + i, (seL4_Word)(uint8_t)np1[i]);
+                            seL4_Call(root_ep, seL4_MessageInfo_new(0, 0, 0, (seL4_Word)(o + nplen)));
+                        }
+                        rc = (int)(int32_t)seL4_GetMR(0);
+                        for (int i = 0; i < (int)sizeof(own); i++) own[i] = 0;
+                        if (!deleting) for (int i = 0; i < (int)sizeof(np1); i++) { np1[i] = 0; np2[i] = 0; }
+                        if (rc == 0) break;
+                        if (rc == -1) { // нет прав ИЛИ неверный свой пароль
+                            sys_puts(console_ep, "Неверный пароль или нет прав. Попытка ");
+                            sys_putdec((seL4_Word)attempt); sys_puts(console_ep, " из ");
+                            sys_putdec((seL4_Word)PW_TRIES_OP); sys_puts(console_ep, ".\n");
+                            if (attempt == PW_TRIES_OP) {
+                                sys_puts(console_ep, "Три неверных пароля — ввод отменён.\n");
+                                rc = -9;
+                            }
+                            continue;
+                        }
+                        break;
+                    }
+                    if (rc == 0) sys_puts(console_ep, deleting ? "Пользователь удалён. Строки о нём в /etc/acl стали недействующими — уберите их 'access del <имя> <путь>'.\n"
+                                                               : "Пароль сменён.\n");
+                    else if (rc == -2) sys_puts(console_ep, "users: неверные параметры.\n");
+                    else if (rc == -3) sys_puts(console_ep, "users: такого пользователя нет.\n");
+                    else if (rc == -4) sys_puts(console_ep, "users: так нельзя — себя или последнего администратора не удалить.\n");
+                    else if (rc == -6) sys_puts(console_ep, "users: чужой пароль менять нельзя — его меняет только владелец.\n");
+                    else if (rc == -5) sys_puts(console_ep, "users: не удалось записать /etc/users (на диске осталось как было).\n");
+                    else if (rc != -9) sys_puts(console_ep, "users: не получилось.\n");
                 }
                 else {
                     // users <имя> — вход
                     int nlen = (int)my_strlen(a1);
                     if (nlen == 0 || nlen > 23) { sys_puts(console_ep, USERS_USAGE); continue; }
+                    // ТРИ ПОПЫТКИ, дальше ввод отменяется (просьба
+                    // пользователя 2026-11-22). Предел именно на НЕВЕРНЫЙ
+                    // пароль, а не на отмену: отменил сам — значит передумал,
+                    // попыток это не тратит.
+                    constexpr int PW_TRIES = 3;
+                    int rc = -1; seL4_Word level = 0;
+                    for (int attempt = 1; attempt <= PW_TRIES; attempt++) {
                     char pw[65];
-                    if (read_password(console_ep, "Пароль: ", pw, (int)sizeof(pw)) < 0) {
-                        sys_puts(console_ep, "users: ввод отменён.\n"); continue;
+                    // Пустой ввод = отмена, см. тот же разбор у `users del`.
+                    if (read_password(console_ep, "Пароль: ", pw, (int)sizeof(pw)) <= 0) {
+                        sys_puts(console_ep, "users: ввод отменён.\n"); rc = -9; break;
                     }
                     int plen = (int)my_strlen(pw);
                     seL4_SetMR(0, SYS_USER_SWITCH);
@@ -4190,9 +4426,24 @@ int main(int argc, char *argv[]) {
                     for (int i = 0; i < nlen; i++) seL4_SetMR(3 + i, (seL4_Word)(uint8_t)a1[i]);
                     for (int i = 0; i < plen; i++) seL4_SetMR(3 + nlen + i, (seL4_Word)(uint8_t)pw[i]);
                     seL4_Call(root_ep, seL4_MessageInfo_new(0, 0, 0, (seL4_Word)(3 + nlen + plen)));
-                    int rc = (int)(int32_t)seL4_GetMR(0);
-                    seL4_Word level = seL4_GetMR(1);
+                    rc = (int)(int32_t)seL4_GetMR(0);
+                    level = seL4_GetMR(1);
                     for (int i = 0; i < (int)sizeof(pw); i++) pw[i] = 0;
+                    if (rc == 0) break;
+                    if (rc == -2) {
+                        sys_puts(console_ep, "Неверный пароль. Попытка ");
+                        sys_putdec((seL4_Word)attempt); sys_puts(console_ep, " из ");
+                        sys_putdec((seL4_Word)PW_TRIES); sys_puts(console_ep, ".\n");
+                        if (attempt == PW_TRIES) {
+                            sys_puts(console_ep, "Три неверных пароля — ввод отменён.\n");
+                            rc = -9;
+                        }
+                        continue;
+                    }
+                    break; // прочие коды повторять бессмысленно
+                    }
+                    if (rc == -9) continue;
+                    {
                     if (rc == 0) {
                         sys_puts(console_ep, "Вы вошли как "); sys_puts(console_ep, a1);
                         sys_puts(console_ep, ", уровень "); sys_putdec(level); sys_puts(console_ep, ".\n");
@@ -4205,12 +4456,13 @@ int main(int argc, char *argv[]) {
                             my_strlcpy(current_working_dir + 6, a1, CWD_SIZE - 6);
                         }
                         vfs_syscall(118, blk_ep, current_working_dir); // SYS_CD, чтобы сервер знал тоже
+                        my_strlcpy(g_user_name, a1, (int)sizeof(g_user_name)); // имя в приглашение
                         show_fs_policy(console_ep, root_ep, my_pid);
                     }
                     else if (rc == -1) sys_puts(console_ep, "users: такого пользователя нет.\n");
-                    else if (rc == -2) sys_puts(console_ep, "users: неверный пароль.\n");
                     else if (rc == -3) sys_puts(console_ep, "users: у этой записи нет пароля — вход закрыт.\n");
-                    else sys_puts(console_ep, "users: войти не удалось (страница политики недоступна?).\n");
+                    else if (rc != -9) sys_puts(console_ep, "users: войти не удалось (страница политики недоступна?).\n");
+                    }
                 }
             }
 
@@ -4229,7 +4481,7 @@ int main(int argc, char *argv[]) {
                     "       access secret <путь>                 — объявить поддерево секретным\n"
                     "       access unsecret <путь>               — снять секретность\n"
                     "       access pid <pid> <права> [путь]      — правило на ПРОЦЕСС (мимо файла)\n"
-                    "       access under <pid> <номер> [p] [предел_КБ] — процесс под модель\n"
+                    "       access under <pid> <номер> [p] [диск_КБ] [озу_КБ] — процесс под модель\n"
                     "       access free <pid>                    — снять процесс с модели\n"
                     "  субъект: имя пользователя из /etc/users либо pid:<число>\n"
                     "  права: буквы rwx либо \"-\" (ничего). Путь \"/\" — весь том.\n"
@@ -4277,8 +4529,21 @@ int main(int argc, char *argv[]) {
                     }
                     seL4_SetMR(0, SYS_RELOAD_ACL);
                     seL4_Call(root_ep, seL4_MessageInfo_new(0, 0, 0, 1));
-                    sys_puts(console_ep, off ? "Поддерево больше не секретное.\n"
-                                             : "Поддерево объявлено секретным: доступ только процессам, запущенным через 'exec -s'.\n");
+                    // ОТВЕТ ОБЯЗАТЕЛЬНО СМОТРИМ. Поймано на железе
+                    // 2026-11-21: правило уходило в /etc/acl, а
+                    // перечитывание root отвергал (не хватало уровня), —
+                    // таблица в странице правила не получала, но шелл всё
+                    // равно печатал "объявлено секретным". То есть человек
+                    // считал поддерево закрытым, а оно было открыто. Хуже
+                    // такой ошибки в этом месте не придумаешь.
+                    int rc_reload = (int)(int32_t)seL4_GetMR(0);
+                    if (rc_reload < 0) {
+                        sys_puts(console_ep, "access: правило записано в /etc/acl, но ПЕРЕЧИТАТЬ его root отказал —\n"
+                                             "  поддерево СЕЙЧАС НЕ закрыто. Нужен уровень 3 (см. строку root'а выше).\n");
+                    } else {
+                        sys_puts(console_ep, off ? "Поддерево больше не секретное.\n"
+                                                 : "Поддерево объявлено секретным: доступ только процессам, запущенным через 'exec -s'.\n");
+                    }
                 }
                 else if (my_strcmp(a1, "set") == 0 || my_strcmp(a1, "del") == 0) {
                     bool removing = (a1[0] == 'd');
@@ -4344,24 +4609,41 @@ int main(int argc, char *argv[]) {
                     char *pid_s = next_token(&cursor);
                     int target = pid_s ? simple_atoi(pid_s) : 0;
                     if (target <= 0) { sys_puts(console_ep, ACCESS_USAGE); continue; }
-                    seL4_Word word = 0, quota = 0;
+                    seL4_Word word = 0, quota = 0, ram = 0;
                     if (!freeing) {
                         char *user_s = next_token(&cursor);
                         char *pflag  = next_token(&cursor);
                         char *kb_s   = next_token(&cursor);
+                        char *ram_s  = next_token(&cursor);
                         int uid = user_s ? simple_atoi(user_s) : 0;
                         bool privileged = (pflag && pflag[0] == 'p');
                         // Необязательный четвёртый аргумент — предел на
                         // процесс в КИЛОБАЙТАХ (шаг 4). Привилегированному
                         // предел не ставится вовсе, см. драйвер.
                         if (kb_s) quota = (seL4_Word)simple_atoi(kb_s) * 1024u;
-                        word = fs_policy_make_word(privileged, uid, 0);
+                        // Пятый аргумент — предел ОЗУ в КИЛОБАЙТАХ. Считает
+                        // его root: процессу его память выделяет он, значит
+                        // он же единственный, кто может её ограничить.
+                        if (ram_s) ram = (seL4_Word)simple_atoi(ram_s) * 1024u;
+                        // УРОВЕНЬ ЦЕЛИ СОХРАНЯЕМ. `access under` — про
+                        // ФАЙЛОВОЕ принуждение, а не про полномочия; уровень
+                        // меняют `users` (входом) и `exec -l` (при запуске).
+                        // Без этой строки постановка под модель обнуляла бы
+                        // уровень: шелл, поставленный под модель, терял бы
+                        // право снять себя с неё — та же ловушка, что
+                        // поймана регрессом у `access free` 2026-11-21.
+                        seL4_SetMR(0, SYS_GET_FS_POLICY);
+                        seL4_SetMR(1, (seL4_Word)target);
+                        seL4_Call(root_ep, seL4_MessageInfo_new(0, 0, 0, 2));
+                        seL4_Word cur_level = (seL4_GetMR(0) >> FS_POLICY_SHIFT_LEVEL) & 0xFF;
+                        word = fs_policy_make_word(privileged, uid, (int)cur_level);
                     }
                     seL4_SetMR(0, SYS_SET_FS_POLICY);
                     seL4_SetMR(1, (seL4_Word)target);
                     seL4_SetMR(2, word);
                     seL4_SetMR(3, quota);
-                    seL4_Call(root_ep, seL4_MessageInfo_new(0, 0, 0, 4));
+                    seL4_SetMR(4, ram);
+                    seL4_Call(root_ep, seL4_MessageInfo_new(0, 0, 0, 5));
                     int rc = (int)(int32_t)seL4_GetMR(0);
                     if (rc == 0) show_fs_policy(console_ep, root_ep, target);
                     else if (rc == -1) sys_puts(console_ep, "access: отказано — этот шелл сам ограничен и не привилегирован.\n");
@@ -4473,12 +4755,46 @@ int main(int argc, char *argv[]) {
             }
 
             else if (my_strcmp(cmd_ptr, "help") == 0) {
-                const char* help_text = "Available: help, time, uptime, date, temp, mboxprobe, cpufreq, peripherals, sleep, ls, ps, cat, cp, grep, echo (> и >>), exec, kill, recover, driver (stop/start/restart), exit, shm, pid, mkdir, cd, pwd, history, ping, send, sendto, recv, netstat, ntp, wifiprobe, wifi (start/stop/restart/scan/connect/clean/status), touch, rm, mv, balance, reboot, usbreset, gpio, i2c (scan/speed/read/write/reg), scsi [reset]\n";
-                if (is_piping) {
-                    sys_write(pipe_fd, help_text);
-                    sys_pipe_wr_close(pipe_fd);
+                // `help` — только имена, `help <команда>` — её аргументы и
+                // пояснения. Одной строкой в 400 символов список читать было
+                // нельзя, а печатать всё подробно — это экран текста на каждый
+                // вызов. Таблица сгенерирована из MD/COMMANDS.md
+                // (tools/gen_help.py), поэтому справка в системе и в
+                // документации не могут разойтись.
+                char *topic = arg;
+                while (topic && *topic == ' ') topic++;
+                if (topic && *topic) {
+                    for (char *q = topic; *q; q++) if (*q == ' ') { *q = '\0'; break; }
+                    int found = -1;
+                    for (int i = 0; i < HELP_TABLE_N; i++)
+                        if (my_strcmp(HELP_TABLE[i].name, topic) == 0) { found = i; break; }
+                    if (found < 0) {
+                        sys_puts(console_ep, "help: нет такой команды: ");
+                        sys_puts(console_ep, topic);
+                        sys_puts(console_ep, "\n  список команд — `help` без аргументов\n");
+                    } else {
+                        sys_puts(console_ep, HELP_TABLE[found].head);
+                        sys_puts(console_ep, "\n");
+                        sys_puts(console_ep, HELP_TABLE[found].text);
+                    }
                 } else {
-                    sys_puts(console_ep, help_text);
+                    // Имена в столбцы по 6: на 80-символьной консоли это
+                    // девять строк вместо сплошной простыни.
+                    char line[128];
+                    int col = 0, len = 0;
+                    line[0] = '\0';
+                    for (int i = 0; i < HELP_TABLE_N; i++) {
+                        int nlen = (int)my_strlen(HELP_TABLE[i].name);
+                        for (int k = 0; k < nlen && len < 120; k++) line[len++] = HELP_TABLE[i].name[k];
+                        for (int k = nlen; k < 13 && len < 120; k++) line[len++] = ' ';
+                        if (++col == 6) {
+                            line[len] = '\0';
+                            sys_puts(console_ep, line); sys_puts(console_ep, "\n");
+                            col = 0; len = 0; line[0] = '\0';
+                        }
+                    }
+                    if (len > 0) { line[len] = '\0'; sys_puts(console_ep, line); sys_puts(console_ep, "\n"); }
+                    sys_puts(console_ep, "Подробнее о команде: help <команда>. Права и пользователи: MD/ACCESS.md\n");
                 }
             }
 
@@ -4539,7 +4855,7 @@ int main(int argc, char *argv[]) {
             else if (my_strcmp(cmd_ptr, "mv") == 0) { run_mv(arg, blk_ep, usb_storage_ep); }
             else if (my_strcmp(cmd_ptr, "ps") == 0) { run_ps(root_ep); }
             else if (my_strcmp(cmd_ptr, "kill") == 0) { run_kill(arg, root_ep); }
-            else if (my_strcmp(cmd_ptr, "top") == 0) { run_top(arg, root_ep); }
+            else if (my_strcmp(cmd_ptr, "top") == 0) { run_top(arg, root_ep, timer_ep); }
             else if (my_strcmp(cmd_ptr, "df") == 0) { run_df(arg, root_ep); }
             else if (my_strcmp(cmd_ptr, "fsck") == 0) { run_fsck(arg, blk_ep, usb_storage_ep); }
             else if (my_strcmp(cmd_ptr, "sync") == 0) { run_sync(arg, blk_ep, usb_storage_ep); }
@@ -4743,11 +5059,17 @@ int main(int argc, char *argv[]) {
                 for (int i = 0; i < 24; i++) seL4_SetMR(i + 1, name_ptr[i]);
                 uint64_t* cwd_ptr = (uint64_t*)cwd_payload;
                 for (int i = 0; i < 8; i++) seL4_SetMR(i + 25, cwd_ptr[i]);
-                int exec_msg_len = 33;
-                if (is_piping) {
-                    seL4_SetMR(33, (seL4_Word)pipe_id);
-                    exec_msg_len = 34;
-                }
+                // pipe_id выставляем ВСЕГДА: длина теперь постоянная (42), и
+                // root читает MR33 безусловно. -1 = конвейера нет.
+                seL4_SetMR(33, is_piping ? (seL4_Word)pipe_id : (seL4_Word)-1);
+                for (int i = 34; i < EXEC_MR_FLAGS_MAGIC; i++) seL4_SetMR(i, 0);
+                // Утилита по имени полномочий не просит: умолчание самое
+                // низкое. Понадобится админская — запускают явно через
+                // `exec -l 3 /sbin/<имя>.elf`.
+                seL4_SetMR(EXEC_MR_FLAGS_MAGIC, EXEC_FLAGS_MAGIC);
+                seL4_SetMR(EXEC_MR_FLAGS, 0);
+                seL4_SetMR(EXEC_MR_LEVEL, FS_LEVEL_MIN);
+                int exec_msg_len = EXEC_MSG_LEN_FLAGS;
                 seL4_Call(root_ep, seL4_MessageInfo_new(0, 0, 0, exec_msg_len));
 
                 int pid = (int)seL4_GetMR(0);

@@ -168,11 +168,29 @@ if [ "$DO_LOAD" = 1 ]; then
     REMOTE_ABS="$(ssh "$CARTO" "cd ~/$CARTO_DIR && pwd")/psych-ward-os.bin"
     echo "[jtagload] 3/4 Заливаю в ОЗУ по $LOAD_ADDR (это десятки секунд, MPSSE 4 МГц) ..."
     HALTED=1
-    ocd --marker "$MARKER" \
+    # ПРОВЕРЯЕМ, ЧТО ЗАЛИЛОСЬ. Поймано 2026-11-22: если плата не в U-Boot, а
+    # уже в загруженной ОС (MMU включён), load_image отвечает "abort occurred",
+    # и образ НЕ попадает в память — а скрипт об этом молчал. Дальше я
+    # несколько прогонов измеряла не тот образ и искала дефекты в коде,
+    # которого на плате не было. Теперь отсутствие строки "bytes written" —
+    # явная остановка с объяснением.
+    ocd_out=$(ocd --marker "$MARKER" \
         -c "targets $TARGET" \
         -c "halt" \
         -c "load_image $REMOTE_ABS $LOAD_ADDR bin" \
-        -c "echo $MARKER"
+        -c "echo $MARKER" 2>&1)
+    echo "$ocd_out"
+    if ! grep -q "bytes written" <<<"$ocd_out"; then
+        echo
+        echo "[jtagload] ОСТАНОВ: образ НЕ залит (нет строки 'bytes written')."
+        if grep -q "abort occurred" <<<"$ocd_out"; then
+            echo "[jtagload]   'abort occurred' = плата НЕ в приглашении U-Boot, а в уже"
+            echo "[jtagload]   загруженной ОС. Заведите её в U-Boot: ../../debug_of_esp32c3/file/power.sh uboot"
+            echo "[jtagload]   (короткий off питание не отрезает — нужен off секунд на 12)."
+        fi
+        echo "[jtagload]   cpu0 остаётся ОСТАНОВЛЕН, резюмнуть: $0 --resume"
+        exit 1
+    fi
 else
     echo "[jtagload] 3/4 Заливка пропущена (--run-only)."
 fi
