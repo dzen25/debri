@@ -28,7 +28,11 @@
 # иначе прогон оставил бы на устройстве известный пароль root.
 #
 # Запуск: ./leveltest.sh
-S="${PSYCH_CONSOLE_DIR:-$(dirname "$(readlink -f "$0")")}"
+# Журнал консоли (console.log) и fifo команд лежат НА УРОВЕНЬ ВЫШЕ: сами
+# тесты переехали в tests/ 2026-11-26, а мост bridge.py и power.sh остались
+# рядом с прошивкой шилда. Поэтому по умолчанию берём РОДИТЕЛЬСКИЙ каталог
+# скрипта, а не его собственный.
+S="${PSYCH_CONSOLE_DIR:-$(dirname "$(dirname "$(readlink -f "$0")")")}"
 PASS="${LEVELTEST_PASS:-testpass}"
 VICTIM=/root/lvl_victim.elf
 
@@ -41,7 +45,7 @@ wait_prompt() {
     local n="${1:-60}" prev=-1 cur
     for _ in $(seq 1 "$n"); do
         cur=$(wc -c < "$S/console.log")
-        if [ "$cur" = "$prev" ] && tail -c 400 "$S/console.log" | grep -qa '/root>'; then return 0; fi
+        if [ "$cur" = "$prev" ] && tail -c 400 "$S/console.log" | grep -qa 'sandbox@'; then return 0; fi
         prev="$cur"; sleep 2
     done
     return 1
@@ -51,7 +55,7 @@ run() {
     echo "$1" > "$S/cmd.fifo"
     for _ in $(seq 1 "$limit"); do
         sleep 2
-        tail -c +$((b + 1)) "$S/console.log" | grep -qa '/root>' && break
+        tail -c +$((b + 1)) "$S/console.log" | grep -qa 'sandbox@' && break
     done
     tail -c +$((b + 1)) "$S/console.log"
 }
@@ -64,7 +68,7 @@ run_pass() { # run_pass <команда> <сколько раз послать �
     for _ in $(seq 1 "$n"); do echo "$PASS" > "$S/cmd.fifo"; sleep 3; done
     for _ in $(seq 1 15); do
         sleep 2
-        tail -c +$((b + 1)) "$S/console.log" | grep -qa '/root>' && break
+        tail -c +$((b + 1)) "$S/console.log" | grep -qa 'sandbox@' && break
     done
     tail -c +$((b + 1)) "$S/console.log"
 }

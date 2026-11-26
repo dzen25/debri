@@ -19,12 +19,16 @@
 #                                             (создаёт /etc/wifi_auto.conf,
 #                                              перезагружает плату, убирает)
 # Либо имя сети в переменной WIFI_SSID.
-S="${PSYCH_CONSOLE_DIR:-$(dirname "$(readlink -f "$0")")}"
+# Журнал консоли (console.log) и fifo команд лежат НА УРОВЕНЬ ВЫШЕ: сами
+# тесты переехали в tests/ 2026-11-26, а мост bridge.py и power.sh остались
+# рядом с прошивкой шилда. Поэтому по умолчанию берём РОДИТЕЛЬСКИЙ каталог
+# скрипта, а не его собственный.
+S="${PSYCH_CONSOLE_DIR:-$(dirname "$(dirname "$(readlink -f "$0")")")}"
 # ВАЖНО: $S — каталог ЖУРНАЛА И ФИФО (его можно переопределить снаружи), а
 # соседние скрипты (power.sh) лежат рядом с этим файлом. Путать нельзя: при
 # переопределённом PSYCH_CONSOLE_DIR "$S/power.sh" не существует, и проверка
 # автозапуска молча не перезагружала плату (поймано прогоном 2026-11-20).
-HERE="$(dirname "$(readlink -f "$0")")"
+HERE="$(dirname "$(dirname "$(readlink -f "$0")")")"  # power.sh/bridge.py живут на уровень выше (tests/ с 2026-11-26)
 SSID="${1:-$WIFI_SSID}"
 WITH_AUTOSTART=0
 [ "$2" = "--autostart" ] && WITH_AUTOSTART=1
@@ -49,7 +53,7 @@ wait_prompt() {
     local n="${1:-60}" prev=-1 cur
     for _ in $(seq 1 "$n"); do
         cur=$(wc -c < "$S/console.log")
-        if [ "$cur" = "$prev" ] && tail -c 400 "$S/console.log" | grep -qa '/root>'; then return 0; fi
+        if [ "$cur" = "$prev" ] && tail -c 400 "$S/console.log" | grep -qa 'sandbox@'; then return 0; fi
         prev="$cur"
         sleep 2
     done
@@ -62,7 +66,7 @@ run() {
     echo "$1" > "$S/cmd.fifo"
     for _ in $(seq 1 "$limit"); do
         sleep 2
-        tail -c +$((b + 1)) "$S/console.log" | grep -qa '/root>' && break
+        tail -c +$((b + 1)) "$S/console.log" | grep -qa 'sandbox@' && break
     done
     tail -c +$((b + 1)) "$S/console.log"
 }

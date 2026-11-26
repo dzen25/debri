@@ -126,6 +126,38 @@ static inline void driver_state_reply_held(bool held)
     if (g_driver_state_slot) g_driver_state_slot[DRIVER_STATE_WORD_REPLY_HELD] = held ? 1 : 0;
 }
 
+// Признак СНЯТ не нами? Значит капу забрал root, спасая умершего клиента
+// (см. main.cpp, rescue_slot), и ответить нам уже нечем.
+//
+// issuse.txt №82: до этой проверки драйвер досчитывал команду и всё равно
+// звал seL4_Send на опустевший слот. Ядро вызов отвергало — данные целы,
+// драйвер жив, — но печатало на консоль
+//   "Attempted to invoke a null cap #27"
+// от имени драйвера. Строка пугающая и легко принимается за дефект
+// хранилища; при разборе зависания она сбивает с пути.
+//
+// Признак читаем, а не пробуем слот: "есть ли капа в слоте" отдельным
+// вызовом в seL4 не спросить, а лишний Move/Delete ради проверки — это и
+// есть то самое предупреждение ядра, только в другом месте.
+static inline bool driver_state_reply_still_held(void)
+{
+    if (!g_driver_state_slot) return true; // страницы нет — ведём себя как раньше
+    return g_driver_state_slot[DRIVER_STATE_WORD_REPLY_HELD] != 0;
+}
+
+// pid умершего клиента, о котором сообщил root (0 = никого).
+static inline seL4_Word driver_state_dead_client(void)
+{
+    if (!g_driver_state_slot) return 0;
+    return g_driver_state_slot[DRIVER_STATE_WORD_DEAD_CLIENT];
+}
+// Снять метку: звонящий с этим pid жив, значит метка относилась к прошлому
+// владельцу номера (см. common.h/DRIVER_STATE_WORD_DEAD_CLIENT).
+static inline void driver_state_clear_dead_client(void)
+{
+    if (g_driver_state_slot) g_driver_state_slot[DRIVER_STATE_WORD_DEAD_CLIENT] = 0;
+}
+
 static inline void driver_state_step(seL4_Word step)
 {
     if (!g_driver_state_slot) return;

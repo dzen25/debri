@@ -14,8 +14,31 @@ util_libs_import_libraries()
 sel4_libs_import_libraries()
  
 # ===================================================================
-# --- ИЗОЛИРОВАННЫЕ ПРОГРАММЫ (USER-SPACE BINARIES) ---
+# --- ВНЕСЕНИЕ ОТКАЗОВ: ВЫКЛЮЧЕНО ПО УМОЛЧАНИЮ ---
 # ===================================================================
+# Полное обоснование — src/h/fault_inject.h. Коротко: примитивы "сорвать
+# ожидание железа" и "подменить ответ драйвера" позволяют заставить драйвер
+# соврать root'у, то есть они сильнее любой калитки полномочий, которая их
+# охраняла бы. Поэтому в рабочем образе этого кода НЕТ ВОВСЕ.
+#
+# Собирать ТОЛЬКО в отдельный каталог и заливать ТОЛЬКО в ОЗУ по JTAG:
+#     ./build_fault_image.sh
+# build_and_sign.sh отказывается подписывать такой образ, и отдельно
+# проверяет сам артефакт на маркер — то есть защита не на моей памяти.
+set(PSYCH_FAULT_INJECT OFF CACHE BOOL "врезки внесения отказов (образ НЕ для карты)")
+if(PSYCH_FAULT_INJECT)
+    message(WARNING "PSYCH_FAULT_INJECT=ON: образ с внесением отказов. На карту он попасть не должен — только JTAG в ОЗУ.")
+endif()
+
+function(psych_fault_flag tgt)
+    if(PSYCH_FAULT_INJECT)
+        target_compile_definitions(${tgt} PRIVATE PSYCH_FAULT_INJECT)
+    endif()
+endfunction()
+
+# ===================================================================
+# --- ИЗОЛИРОВАННЫЕ ПРОГРАММЫ (USER-SPACE BINARIES) ---
+# ===================================================
 
 add_executable(uart_driver src/uart_driver.cpp)
 target_include_directories(uart_driver PRIVATE "${CMAKE_BINARY_DIR}/libsel4/autoconf" "${CMAKE_BINARY_DIR}/kernel/gen_config" "${CMAKE_BINARY_DIR}/libsel4/gen_config")
@@ -179,6 +202,14 @@ target_link_libraries(sel4test-driver
 set_target_properties(sel4test-driver PROPERTIES LINKER_LANGUAGE CXX)
 
 include(rootserver)
+# Флаг получают ровно четыре цели: root (взвод), blk/usb (сами врезки) и
+# шелл (команда fault). Остальным он не нужен — чем меньше образов отличается
+# от рабочих, тем меньше разница между тем, что проверяем, и тем, что ездит.
+psych_fault_flag(sel4test-driver)
+psych_fault_flag(blk_driver)
+psych_fault_flag(usb_driver)
+psych_fault_flag(shell)
+
 DeclareRootserver(sel4test-driver)
 
 add_executable(test_app src/test.cpp)
@@ -206,7 +237,7 @@ target_link_libraries(test_app sel4 sel4runtime muslc)
 # резолвится через -I src (см. target_include_directories ниже), а не
 # относительно файла.
 set(PSYCH_TEST_USB     hotplugtest stalltest usbguardtest)
-set(PSYCH_TEST_STORAGE logtest hashtest dirfulltest leaktest)
+set(PSYCH_TEST_STORAGE logtest hashtest dirfulltest leaktest plosstest fsfuzz)
 set(PSYCH_TEST_PROC    clonetest orphantest spawnloop coretest recovertest killwindow stresstest accesstest)
 set(PSYCH_TEST_IPC     holdshm proxytest)
 set(PSYCH_TEST_CONSOLE ctrlbytetest timedread)

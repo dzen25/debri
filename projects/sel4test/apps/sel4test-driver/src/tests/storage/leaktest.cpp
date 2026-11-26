@@ -22,7 +22,7 @@
 // драйвер. Это и есть проверяемый путь.
 //
 // Запуск (готовит файлы и объявляет поддерево секретным скрипт
-// uart_wifi_JTAG/debug_of_esp32c3/file/secrettest.sh):
+// uart_wifi_JTAG/debug_of_esp32c3/file/tests/secrettest.sh):
 //   exec -s /sbin/tests/leaktest.elf
 
 static SysClientEnv env;

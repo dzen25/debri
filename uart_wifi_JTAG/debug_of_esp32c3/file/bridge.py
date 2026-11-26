@@ -5,7 +5,7 @@
 # Почему демон, а не nc на каждую команду: мост принимает одного TCP-клиента, и
 # переподключение на каждую команду теряет вывод между ними, в том числе
 # загрузочный, который и нужен целиком.
-import socket, threading, sys, os, time
+import socket, threading, sys, os, time, urllib.request
 
 IP, PORT = sys.argv[1], int(sys.argv[2])
 # Каталог журнала и fifo. По умолчанию — рядом со скриптом, но копия,
@@ -86,6 +86,53 @@ def reader():
                 f.flush()
 
 
+# --- Питание: ИЗМЕРЕНИЕ, а не вывод из косвенных признаков ---------------
+#
+# ЗАЧЕМ ЭТО ЗДЕСЬ. Харнессы раньше решали "включена ли плата" по приросту
+# журнала или по наличию приглашения в его хвосте. За одну сессию это дало
+# три ложных вердикта подряд: "порча данных", "плата не включается" и
+# "зависание" — все три оказались про измерение, а не про систему
+# (issuse.txt №83). Шилд теперь мерит напряжение на рельсе 3.3 В самой
+# платы и отдаёт его по HTTP /power; мост опрашивает и кладёт в файл, чтобы
+# любой скрипт читал ОДНУ строку вместо собственного curl.
+#
+# power.state — последнее состояние, перезаписывается целиком:
+#   <unixtime> state=on rail_mv=3290 rail_min_mv=3270 ctrl=on wired=yes
+# power.log — то же с историей, чтобы можно было посмотреть ПОСЛЕ прогона,
+# когда именно питание ушло и была ли просадка.
+#
+# ЕСЛИ ДАТЧИК НЕ ПОДКЛЮЧЁН или прошивка шилда старая, в state попадает
+# unknown — и это ОБЯЗАНО отличаться от off: иначе отсутствие провода
+# выглядело бы как доказательство, что питание снято.
+pstate = os.path.join(base, "power.state")
+plog = os.path.join(base, "power.log")
+POWER_POLL_S = float(os.environ.get("PSYCH_POWER_POLL_S", "2"))
+
+
+def power_poller():
+    last_line = None
+    while True:
+        try:
+            with urllib.request.urlopen("http://%s/power" % IP, timeout=3) as r:
+                body = r.read().decode("utf-8", "replace").strip()
+            line = body.splitlines()[0] if body else "state=unknown reason=empty"
+        except Exception as e:
+            # Старая прошивка шилда (нет /power) или шилд недоступен — оба
+            # случая означают "не знаем", а не "выключено".
+            line = "state=unknown reason=%s" % type(e).__name__
+        stamped = "%d %s" % (int(time.time()), line)
+        tmp = pstate + ".tmp"
+        with open(tmp, "w") as f:
+            f.write(stamped + "\n")
+        os.replace(tmp, pstate)   # атомарно: читатель никогда не увидит полстроки
+        if line != last_line:
+            with open(plog, "a") as f:
+                f.write(time.strftime("%F %T ") + line + "\n")
+            last_line = line
+        time.sleep(POWER_POLL_S)
+
+
+threading.Thread(target=power_poller, daemon=True).start()
 threading.Thread(target=reader, daemon=True).start()
 
 # Одна строка из fifo = одна строка в плату. Открываем в цикле, потому что

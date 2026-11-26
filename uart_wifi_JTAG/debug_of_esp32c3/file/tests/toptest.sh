@@ -12,7 +12,11 @@
 # значит обновление идёт само, без участия человека.
 #
 # Запуск: ./toptest.sh
-S="${PSYCH_CONSOLE_DIR:-$(dirname "$(readlink -f "$0")")}"
+# Журнал консоли (console.log) и fifo команд лежат НА УРОВЕНЬ ВЫШЕ: сами
+# тесты переехали в tests/ 2026-11-26, а мост bridge.py и power.sh остались
+# рядом с прошивкой шилда. Поэтому по умолчанию берём РОДИТЕЛЬСКИЙ каталог
+# скрипта, а не его собственный.
+S="${PSYCH_CONSOLE_DIR:-$(dirname "$(dirname "$(readlink -f "$0")")")}"
 HDR='CORE'
 
 pass=0; fail=0
@@ -24,7 +28,7 @@ wait_prompt() {
     local n="${1:-60}" prev=-1 cur
     for _ in $(seq 1 "$n"); do
         cur=$(wc -c < "$S/console.log")
-        if [ "$cur" = "$prev" ] && tail -c 400 "$S/console.log" | grep -qa '/root>'; then return 0; fi
+        if [ "$cur" = "$prev" ] && tail -c 400 "$S/console.log" | grep -qa 'sandbox@'; then return 0; fi
         prev="$cur"; sleep 2
     done
     return 1
@@ -34,7 +38,7 @@ run() {
     echo "$1" > "$S/cmd.fifo"
     for _ in $(seq 1 "$limit"); do
         sleep 2
-        tail -c +$((b + 1)) "$S/console.log" | grep -qa '/root>' && break
+        tail -c +$((b + 1)) "$S/console.log" | grep -qa 'sandbox@' && break
     done
     tail -c +$((b + 1)) "$S/console.log"
 }
@@ -80,7 +84,7 @@ base=$(wc -c < "$S/console.log")
 echo "" > "$S/cmd.fifo"     # перевод строки — это и есть "любая клавиша"
 sleep 3
 chunk=$(tail -c +$((base + 1)) "$S/console.log")
-if tail -c 200 "$S/console.log" | grep -qa '/root>'; then
+if tail -c 200 "$S/console.log" | grep -qa 'sandbox@'; then
     ok "приглашение вернулось"
 else
     no "приглашение не вернулось — показ не прекратился"

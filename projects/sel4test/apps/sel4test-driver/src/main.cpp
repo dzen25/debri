@@ -1,4 +1,6 @@
 #include "h/common.h"
+#define PSYCH_FAULT_ROOT_ONLY 1 // root'у нужны только имена точек, без драйверной части
+#include "h/fault_inject.h" // ТОЛЬКО под -DPSYCH_FAULT_INJECT: имена точек + раскладка слова
 #include "h/allocator.h"
 #include "h/uart.h"
 #include "h/hw_timer.h"
@@ -3524,6 +3526,15 @@ static seL4_Word root_now_ms(seL4_CPtr timer_ep) {
 }
 
 // Слово слота по индексу (см. common.h/DRIVER_STATE_WORD_*).
+// Пишем слово в слот ДРАЙВЕРА. Нужно ровно для одного: сняв у драйвера
+// reply-капу, сказать ему об этом (issuse.txt №82) — иначе он ответит в
+// пустой слот и ядро напишет про null cap от его имени.
+static void driver_state_set_word(int is_driver, int word, seL4_Word value) {
+    if (g_driver_state_page == nullptr) return;
+    if (is_driver < 1 || is_driver > 6) return;
+    g_driver_state_page[(seL4_Word)is_driver * (DRIVER_STATE_SLOT_STRIDE / sizeof(seL4_Word)) + word] = value;
+}
+
 static seL4_Word driver_state_word(int is_driver, int word) {
     if (g_driver_state_page == nullptr) return 0;
     if (is_driver < 1 || is_driver > 6) return 0;
@@ -4281,6 +4292,17 @@ static void generic_recover_process(int pid, seL4_CPtr ep, seL4_CPtr med_ep, Psy
     // сообщает факт (common.h/DRIVER_STATE_WORD_REPLY_HELD), а признак
     // ставится ДО SaveCaller — то есть ложноположительный возможен, а
     // ложноотрицательный нет, и ни один спасаемый клиент не теряется.
+    // СООБЩАЕМ ДРАЙВЕРАМ ФС, ЧЕЙ ПОТОК СЕЙЧАС ИСЧЕЗНЕТ. Отложенная
+    // reply-капа этого клиента лежит в CNode драйвера, и ЯДРО обнулит её
+    // при разрушении потока — драйвер об этом не узнает и пошлёт ответ в
+    // пустой слот, а ядро напечатает от его имени про null cap
+    // (issuse.txt №82). Пишем ДО разрушения: после — уже поздно, строка
+    // успеет появиться.
+    // Пишем обоим: какой из двух обслуживает этого клиента, root не знает,
+    // а ложная метка безвредна — драйвер сверяет её с pid СВОЕГО звонящего.
+    driver_state_set_word(3, DRIVER_STATE_WORD_DEAD_CLIENT, (seL4_Word)pid);
+    driver_state_set_word(6, DRIVER_STATE_WORD_DEAD_CLIENT, (seL4_Word)pid);
+
     bool victim_may_hold_reply = (driver_state_word(meta.is_driver, DRIVER_STATE_WORD_REPLY_HELD) != 0);
     if ((meta.is_driver == 3 || meta.is_driver == 6) && victim_may_hold_reply) {
         seL4_CPtr rescue_slot = alloc.alloc_slot();
@@ -4288,6 +4310,12 @@ static void generic_recover_process(int pid, seL4_CPtr ep, seL4_CPtr med_ep, Psy
             seL4_Error rescue_err = seL4_CNode_Move(root_cnode, rescue_slot, seL4_WordBits,
                                                      meta.cspace, VFS_PENDING_REPLY_SLOT, 8);
             if (rescue_err == seL4_NoError) {
+                // Капа ушла из слота драйвера — СНИМАЕМ признак, иначе
+                // драйвер досчитает команду и пошлёт ответ в пустоту
+                // (issuse.txt №82). Порядок важен: сначала признак, потом
+                // ответ клиенту — наоборот драйвер успел бы проверить
+                // ещё поднятый признак.
+                driver_state_set_word(meta.is_driver, DRIVER_STATE_WORD_REPLY_HELD, 0);
                 uart_puts("[WATCHDOG] Найден зависший VFS-клиент — будим с ошибкой вместо вечного зависания.\n");
                 seL4_SetMR(0, (seL4_Word)-1); // общий "ошибка" статус, тот же, что и у обычных VFS-неудач
                 seL4_SetMR(1, 0);
@@ -8242,7 +8270,13 @@ int main(int argc, char *argv[]) {
                     }
                     seL4_SetMR(0, 0);
                 } else {
-                    seL4_SetMR(0, (seL4_Word)-1);
+                    // НЕТ ТАКОГО ПРОЦЕССА — отдельный код, а не тот же -1,
+                    // что у попытки убить rootserver. Шелл по -1 печатал
+                    // "Нельзя убить rootserver", и на уже завершившемся pid
+                    // это сообщение уводило в сторону: 2026-11-26 на нём
+                    // потерялось время при разборе, почему kill "не
+                    // сработал", хотя процесс просто успел выйти сам.
+                    seL4_SetMR(0, (seL4_Word)-3);
                 }
                 seL4_Reply(seL4_MessageInfo_new(0, 0, 0, 1));
                 break;
@@ -9150,6 +9184,51 @@ int main(int argc, char *argv[]) {
                 break;
             }
 
+#ifdef PSYCH_FAULT_INJECT
+            // ВНЕСЕНИЕ ОТКАЗОВ. Обработчика НЕТ в рабочем образе — весь
+            // case под флагом сборки, см. h/fault_inject.h про то, почему
+            // выбран #ifdef, а не калитка полномочий.
+            // Драйвер определяется ТОЧКОЙ, а не отдельным аргументом: так
+            // нельзя взвести отказ "sd" в usb_driver'е и потом полчаса
+            // объяснять себе, почему не срабатывает.
+            case SYS_FAULT: {
+                seL4_Word act = seL4_GetMR(1), site = seL4_GetMR(2), cnt = seL4_GetMR(3);
+                int fslot = (site >= FAULT_SITE_SD_CMD && site <= FAULT_SITE_SD_IRPT) ? 3
+                          : (site == FAULT_SITE_USB_CMD || site == FAULT_SITE_USB_XFER) ? 6 : -1;
+                if (act == FAULT_ACT_STATUS) {
+                    // Отдаём ОБА слова, blk и usb: взведено может быть
+                    // только одно, но "взведено не там, где смотрю" — самая
+                    // частая ошибка оператора, и пусть она будет видна.
+                    seL4_SetMR(0, 0);
+                    seL4_SetMR(1, driver_state_word(3, DRIVER_STATE_WORD_FAULT));
+                    seL4_SetMR(2, driver_state_word(6, DRIVER_STATE_WORD_FAULT));
+                } else if (fslot < 0 || (act == FAULT_ACT_ARM && (cnt == 0 || cnt > FAULT_W_COUNT_MASK))) {
+                    seL4_SetMR(0, (seL4_Word)-2);
+                    seL4_SetMR(1, 0); seL4_SetMR(2, 0);
+                } else if (act == FAULT_ACT_DISARM) {
+                    driver_state_set_word(fslot, DRIVER_STATE_WORD_FAULT, 0);
+                    uart_puts("[ROOT] отказ разоружён\n");
+                    seL4_SetMR(0, 0); seL4_SetMR(1, 0); seL4_SetMR(2, 0);
+                } else if (act == FAULT_ACT_ARM) {
+                    // МАГИЯ ОБЯЗАТЕЛЬНА: без неё драйвер не отличит взвод от
+                    // мусора в разделяемой памяти (см. FAULT_W_MAGIC).
+                    driver_state_set_word(fslot, DRIVER_STATE_WORD_FAULT,
+                                          FAULT_W_MAGIC | ((site & FAULT_W_SITE_MASK) << FAULT_W_SITE_SHIFT) | (cnt & FAULT_W_COUNT_MASK));
+                    // Громко и с параметрами: взвод обязан быть виден в
+                    // журнале, иначе потом не отличить внесённый отказ от
+                    // настоящего — а это и есть цена забытого взвода.
+                    uart_puts("[ROOT] ВЗВЕДЁН отказ в точке ");
+                    uart_puts(fault_site_name(site));
+                    uart_puts("\n");
+                    seL4_SetMR(0, 0); seL4_SetMR(1, 0); seL4_SetMR(2, 0);
+                } else {
+                    seL4_SetMR(0, (seL4_Word)-2);
+                    seL4_SetMR(1, 0); seL4_SetMR(2, 0);
+                }
+                seL4_Reply(seL4_MessageInfo_new(0, 0, 0, 3));
+                break;
+            }
+#endif
             case SYS_PROC_INFO: {
                 char info_name[32] = {0};
                 uint64_t* info_name_ptr = (uint64_t*)info_name;

@@ -3,6 +3,8 @@
 #include "h/platform.h"
 #include "h/fs_policy.h" // шаг 1 модели доступа: команда access
 #include "h/help_table.h" // справка: сгенерирована из MD/COMMANDS.md
+#define PSYCH_FAULT_ROOT_ONLY 1 // шеллу, как и root'у, нужны только имена точек
+#include "h/fault_inject.h"     // команда fault существует ТОЛЬКО в сборке с отказами
 #include <stdint.h>
 
 // Адреса для синхронизации доступа к VFS и TTY
@@ -2167,6 +2169,11 @@ static void run_kill(char *arg, seL4_CPtr root_ep) {
         sys_puts(0, "Доступ запрещён: kill может выполнять только shell/доверенные /sbin-сервисы.\n");
     } else if ((int)status == -1) {
         sys_puts(0, "Нельзя убить rootserver.\n");
+    } else if ((int)status == -3) {
+        // До 2026-11-26 здесь печаталось то же "Нельзя убить rootserver" —
+        // см. SYS_KILL в main.cpp. Неверное сообщение дороже отсутствия
+        // сообщения: оно отправляет искать не тот дефект.
+        sys_puts(0, "kill: нет процесса с таким pid (возможно, он уже завершился).\n");
     } else {
         sys_puts(0, "Signal sent.\n");
     }
@@ -2392,9 +2399,114 @@ static void usb_put_dec(uint32_t val) {
 // резерва кластеров (4-64 МБ) или при любой операции с каталогом, а сброс
 // платы при залипании шины случается без предупреждения. После `sync` потеря
 // при сбросе ограничена тем, что записано ПОСЛЕ него.
+#ifdef PSYCH_FAULT_INJECT
+// Команда внесения отказов. Существует ТОЛЬКО в сборке с -DPSYCH_FAULT_INJECT
+// (см. h/fault_inject.h про то, почему не калитка полномочий). В справке её
+// нет сознательно: help генерируется из MD/COMMANDS.md для рабочей системы,
+// и команды, которой в рабочем образе не существует, там быть не должно.
+//
+//   fault                      — что взведено и что уже сработало
+//   fault arm <точка> <N>      — сорвать N-й вызов в этой точке, ОДИН раз
+//   fault off                  — разоружить
+static seL4_Word fault_site_by_name(const char *n)
+{
+    if (my_strcmp(n, "sd-cmd")   == 0) return FAULT_SITE_SD_CMD;
+    if (my_strcmp(n, "sd-dat")   == 0) return FAULT_SITE_SD_DAT;
+    if (my_strcmp(n, "sd-irpt")  == 0) return FAULT_SITE_SD_IRPT;
+    if (my_strcmp(n, "usb-cmd")  == 0) return FAULT_SITE_USB_CMD;
+    if (my_strcmp(n, "usb-xfer") == 0) return FAULT_SITE_USB_XFER;
+    return FAULT_SITE_NONE;
+}
+
+// sys_puts в шелле ИГНОРИРУЕТ первый аргумент (пишет в stdout, см. его
+// определение выше), поэтому здесь 0 — как и в остальных командах,
+// которым console_ep в область видимости не передаётся.
+static void fault_print_word(const char *who, seL4_Word w)
+{
+    sys_puts(0, "  ");
+    sys_puts(0, who);
+    // Сырое слово печатаем ВСЕГДА: трактовка без числа не даёт разобраться,
+    // когда они расходятся (ровно это и случилось 2026-11-27).
+    sys_puts(0, " [сырое ");
+    { const char *hx = "0123456789ABCDEF"; char hb[19]; hb[0]='0'; hb[1]='x';
+      for (int i = 0; i < 16; i++) hb[2+i] = hx[(w >> ((15-i)*4)) & 0xF];
+      hb[18] = '\0'; sys_puts(0, hb); }
+    sys_puts(0, "]");
+    if ((w & FAULT_W_MAGIC_MASK) != FAULT_W_MAGIC) {
+        // Без магии это НЕ взвод, а мусор; говорим это прямо, а не
+        // показываем расшифровку случайных битов как состояние.
+        if (w == 0) sys_puts(0, ": не взведено\n");
+        else        sys_puts(0, ": не взведено (в слове посторонние данные)\n");
+        return;
+    }
+    seL4_Word site = (w >> FAULT_W_SITE_SHIFT) & FAULT_W_SITE_MASK;
+    sys_puts(0, ": точка ");
+    sys_puts(0, fault_site_name(site));
+    if (w & FAULT_W_FIRED) {
+        sys_puts(0, " — СРАБОТАЛО (разоружено само, взводить заново)\n");
+    } else {
+        sys_puts(0, ", осталось вызовов до отказа: ");
+        sys_putdec(w & FAULT_W_COUNT_MASK);
+        sys_puts(0, "\n");
+    }
+}
+
+static void run_fault(char *arg, seL4_CPtr root_ep)
+{
+    char *a1 = arg; char *a2 = nullptr; char *a3 = nullptr;
+    if (a1) {
+        while (*a1 == ' ') a1++;
+        a2 = a1; while (*a2 && *a2 != ' ') a2++;
+        if (*a2) { *a2++ = '\0'; while (*a2 == ' ') a2++; a3 = a2; while (*a3 && *a3 != ' ') a3++; if (*a3) { *a3++ = '\0'; while (*a3 == ' ') a3++; } }
+    }
+    seL4_Word act = FAULT_ACT_STATUS, site = FAULT_SITE_NONE, cnt = 0;
+    if (a1 && *a1) {
+        if (my_strcmp(a1, "off") == 0 || my_strcmp(a1, "disarm") == 0) {
+            // Разоружать без указания точки нельзя: слово у blk и usb своё,
+            // и "разоружил не там" выглядело бы как "разоружил".
+            if (!a2 || !*a2) { sys_puts(0, "fault off <точка>\n"); return; }
+            act = FAULT_ACT_DISARM; site = fault_site_by_name(a2);
+        } else if (my_strcmp(a1, "arm") == 0) {
+            if (!a2 || !*a2 || !a3 || !*a3) {
+                sys_puts(0, "fault arm <точка> <N>\n"
+                                     "  точки: sd-cmd sd-dat sd-irpt usb-cmd usb-xfer\n");
+                return;
+            }
+            act = FAULT_ACT_ARM; site = fault_site_by_name(a2);
+            cnt = 0; for (const char *p = a3; *p >= '0' && *p <= '9'; p++) cnt = cnt * 10 + (seL4_Word)(*p - '0');
+        } else if (my_strcmp(a1, "status") != 0) {
+            sys_puts(0, "fault [status] | fault arm <точка> <N> | fault off <точка>\n");
+            return;
+        }
+    }
+    if (act != FAULT_ACT_STATUS && site == FAULT_SITE_NONE) {
+        sys_puts(0, "fault: неизвестная точка; есть sd-cmd sd-dat sd-irpt usb-cmd usb-xfer\n");
+        return;
+    }
+    seL4_SetMR(0, SYS_FAULT); seL4_SetMR(1, act); seL4_SetMR(2, site); seL4_SetMR(3, cnt);
+    seL4_MessageInfo_t r = seL4_Call(root_ep, seL4_MessageInfo_new(0, 0, 0, 4));
+    // ОТВЕТ ЗАБИРАЕМ ДО ЛЮБОЙ ПЕЧАТИ. sys_puts — это IPC-вызов, который
+    // пакует строку в те же регистры сообщения; печать перед чтением MR1/MR2
+    // затирает ответ root'а. Пойманo 2026-11-27: шелл показывал в слове
+    // взвода 0xD1 — это первый байт строки «состояние» в UTF-8, то есть мою
+    // же строку. Root при этом отдавал верное значение.
+    seL4_Word w_blk = 0, w_usb = 0;
+    if (seL4_MessageInfo_get_length(r) >= 3) { w_blk = seL4_GetMR(1); w_usb = seL4_GetMR(2); }
+    seL4_Word rc_fault = seL4_GetMR(0);
+    if (seL4_MessageInfo_get_length(r) < 3) { sys_puts(0, "fault: root не ответил (в рабочем образе этого вызова нет)\n"); return; }
+    if ((int)rc_fault != 0) { sys_puts(0, "fault: отказ (плохие аргументы)\n"); return; }
+    if (act == FAULT_ACT_ARM)    sys_puts(0, "fault: взведено, сработает ОДИН раз\n");
+    if (act == FAULT_ACT_DISARM) sys_puts(0, "fault: разоружено\n");
+    sys_puts(0, "состояние внесения отказов:\n");
+    fault_print_word("blk_driver", w_blk);
+    fault_print_word("usb_driver", w_usb);
+}
+#endif // PSYCH_FAULT_INJECT
+
 static void run_sync(char *arg, seL4_CPtr blk_ep, seL4_CPtr usb_ep) {
     char path[256];
-    char *p = arg; while (*p == ' ') p++;
+    char *p = arg ? arg : (char*)""; // без аргументов arg = nullptr, см. run_fsck
+    while (*p == ' ') p++;
     if (*p == '\0') my_strlcpy(path, "/", sizeof(path));
     else my_strlcpy(path, p, sizeof(path));
     seL4_CPtr ep = route_vfs_path(path, blk_ep, usb_ep);
@@ -2410,7 +2522,11 @@ static void run_sync(char *arg, seL4_CPtr blk_ep, seL4_CPtr usb_ep) {
 
 static void run_fsck(char *arg, seL4_CPtr blk_ep, seL4_CPtr usb_ep) {
     bool do_free = false;
-    char *p = arg;
+    // arg == nullptr, когда команду набрали БЕЗ аргументов — а это самый
+    // обычный способ её набрать. Разыменование здесь роняло шелл на
+    // голом `fsck` (hw 2026-11-26, FATAL FAULT по адресу 0), и сторож
+    // поднимал его заново. Тот же недосмотр был в `sync`.
+    char *p = arg ? arg : (char*)"";
     while (*p == ' ') p++;
     if (p[0]=='-' && p[1]=='-' && p[2]=='f' && p[3]=='r' && p[4]=='e' && p[5]=='e') {
         do_free = true; p += 6;
@@ -2425,12 +2541,25 @@ static void run_fsck(char *arg, seL4_CPtr blk_ep, seL4_CPtr usb_ep) {
     my_strlcpy(shm_base, path, SHM_TOTAL_SIZE);
     seL4_SetMR(0, 129);
     seL4_SetMR(1, do_free ? 1u : 0u);
-    seL4_Call(ep, seL4_MessageInfo_new(0, 0, 0, 2));
+    seL4_MessageInfo_t fsck_reply = seL4_Call(ep, seL4_MessageInfo_new(0, 0, 0, 2));
     int st = (int)seL4_GetMR(0);
     uint32_t orphan = (uint32_t)seL4_GetMR(1);
     uint32_t freed  = (uint32_t)seL4_GetMR(2);
     uint32_t bpc    = (uint32_t)seL4_GetMR(3);
     uint32_t complete = (uint32_t)seL4_GetMR(4);
+    // Проверки целостности (2026-11-26). Старая прошивка их не присылает,
+    // поэтому читаем по ДЛИНЕ ответа, а не слепо: иначе в этих полях
+    // оказался бы мусор из прошлого сообщения.
+    uint32_t cross = 0, freeref = 0, chainbad = 0, bad_entries = 0, bad_sets = 0;
+    if (seL4_MessageInfo_get_length(fsck_reply) >= 8) {
+        cross    = (uint32_t)seL4_GetMR(5);
+        freeref  = (uint32_t)seL4_GetMR(6);
+        chainbad = (uint32_t)seL4_GetMR(7);
+    }
+    if (seL4_MessageInfo_get_length(fsck_reply) >= 10) {
+        bad_entries = (uint32_t)seL4_GetMR(8);
+        bad_sets    = (uint32_t)seL4_GetMR(9);
+    }
     vfs_unlock();
 
     if (complete == 0) {
@@ -2450,6 +2579,52 @@ static void run_fsck(char *arg, seL4_CPtr blk_ep, seL4_CPtr usb_ep) {
         sys_puts(0, " МБ");
     }
     sys_puts(0, "\n");
+    // ЦЕЛОСТНОСТЬ — ОТДЕЛЬНО ОТ УТЕЧКИ МЕСТА. Висящие кластеры это потеря
+    // МЕСТА и норма после обрыва питания. Три числа ниже означают порчу
+    // ДАННЫХ, и каждое надо называть своими словами: человек должен понять,
+    // чем ему это грозит, а не увидеть «обнаружено 2».
+    if (cross || freeref || chainbad || bad_entries || bad_sets) {
+        sys_puts(0, "fsck: НАЙДЕНА ПОРЧА, это не утечка места:\n");
+        if (cross) {
+            sys_puts(0, "  перекрёстных ссылок: "); usb_put_dec(cross);
+            sys_puts(0, " — кластер принадлежит ДВУМ файлам сразу.\n"
+                        "    Запись в один портит другой; удаление одного заберёт данные\n"
+                        "    у живого. Так выглядит обрыв питания на переименовании: два\n"
+                        "    имени на одни кластеры. Уберите лишнее имя (rm), затем fsck.\n");
+        }
+        if (freeref) {
+            sys_puts(0, "  ссылок на свободные кластеры: "); usb_put_dec(freeref);
+            sys_puts(0, " — файл указывает на место,\n"
+                        "    которое карта считает свободным: следующая запись выдаст его\n"
+                        "    другому файлу. Скопируйте такие файлы и перезапишите.\n");
+        }
+        if (chainbad) {
+            sys_puts(0, "  цепочек не по длине: "); usb_put_dec(chainbad);
+            sys_puts(0, " — длина файла и длина его цепочки\n"
+                        "    кластеров не совпали: файл либо «читается» за свои данные,\n"
+                        "    либо держит лишний хвост.\n");
+        }
+        if (bad_entries) {
+            sys_puts(0, "  битых записей каталога: "); usb_put_dec(bad_entries);
+            sys_puts(0, " — запись разобрана, но её поля\n"
+                        "    не сошлись (контрольная сумма набора, длина имени, кластер вне\n"
+                        "    кучи). Такой файл НЕ открывается: отдать по испорченной записи\n"
+                        "    чужие кластеры хуже отказа. В ls он помечен <битая:...>, убрать\n"
+                        "    его можно rm — место потом подберёт fsck.\n");
+        }
+        if (bad_sets) {
+            sys_puts(0, "  неразобранных наборов записей: "); usb_put_dec(bad_sets);
+            sys_puts(0, " — набор порван так, что\n"
+                        "    даже имя не прочитать. Его кластеры при обходе не помечаются и\n"
+                        "    выглядят висящими — поэтому освобождение запрещено.\n");
+        }
+        sys_puts(0, "  Освобождение при любой из этих находок ЗАПРЕЩЕНО: достижимость\n"
+                    "  уже не та, которой можно верить.\n");
+    } else if (complete != 0 && st == 0) {
+        sys_puts(0, "fsck: целостность в порядке (перекрёстных ссылок нет, ссылок на\n"
+                    "      свободное нет, длины цепочек сошлись, записи каталога прошли\n"
+                    "      строгую проверку).\n");
+    }
     if (do_free) {
         sys_puts(0, "fsck: освобождено кластеров ");
         usb_put_dec(freed);
@@ -2551,6 +2726,14 @@ int main(int argc, char *argv[]) {
     }
     cmd_argv[cmd_argc] = nullptr;
     
+#ifdef PSYCH_FAULT_INJECT
+    // Баннер ставится ВПЛОТНУЮ к строке готовности, по которой харнессы
+    // ждут плату: значит ни один прогон не сможет "не заметить", что перед
+    // ним образ, умеющий врать. Харнесс внесения отказов ТРЕБУЕТ эту
+    // строку, а регрессионные — обязаны при ней отказываться работать.
+    sys_puts(console_ep, "\n" FAULT_BUILD_BANNER
+                         "[FAULT] точки: sd-cmd sd-dat sd-irpt usb-cmd usb-xfer; команда: fault\n");
+#endif
     sys_puts(console_ep, "\n=================================================\n"
                           "  All modules online.\n"
                           "=================================================\n\n");
@@ -4858,6 +5041,9 @@ int main(int argc, char *argv[]) {
             else if (my_strcmp(cmd_ptr, "top") == 0) { run_top(arg, root_ep, timer_ep); }
             else if (my_strcmp(cmd_ptr, "df") == 0) { run_df(arg, root_ep); }
             else if (my_strcmp(cmd_ptr, "fsck") == 0) { run_fsck(arg, blk_ep, usb_storage_ep); }
+#ifdef PSYCH_FAULT_INJECT
+            else if (my_strcmp(cmd_ptr, "fault") == 0) { run_fault(arg, root_ep); }
+#endif
             else if (my_strcmp(cmd_ptr, "sync") == 0) { run_sync(arg, blk_ep, usb_storage_ep); }
             else if (my_strcmp(cmd_ptr, "free") == 0) { run_free(root_ep); }
             else if (my_strcmp(cmd_ptr, "balance") == 0) { run_balance(root_ep); }

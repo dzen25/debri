@@ -1,6 +1,7 @@
 #include <sel4/sel4.h>
 #include "h/common.h"
 #include "h/driver_state.h"
+#include "h/fault_inject.h" // врезки отказов; в рабочей сборке — пустышки
 #include "h/fs_policy.h" // шаг 1 модели доступа: проверка прав на путь
 #include "h/exfat.h"
 #include "h/platform.h"
@@ -450,6 +451,11 @@ static void notify_root_irq_handled() {
 // vfs_lock, и снаружи это выглядит как зависание всей системы, а не как
 // ошибка одной команды (hw 2026-09-11).
 static bool emmc_wait_cmd_ready(uint32_t timeout_ms = 200) {
+    // Врезка отказа. В рабочей сборке fault_tick() — пустышка, которую
+    // компилятор убирает целиком; здесь она стоит без #ifdef СОЗНАТЕЛЬНО,
+    // чтобы точку врезки нельзя было потерять при правке функции, а
+    // отсутствие в рабочем образе доказывалось проверкой артефакта.
+    if (fault_tick(FAULT_SITE_SD_CMD)) return false;
     if (g_cntfrq == 0) { // до чтения CNTFRQ_EL0 — прежнее поведение
         uint32_t t = 1000000;
         while (*emmc_reg(EMMC_STATUS_OFFSET) & EMMC_STATUS_CMD_INHIBIT) {
@@ -467,6 +473,7 @@ static bool emmc_wait_cmd_ready(uint32_t timeout_ms = 200) {
 }
 
 static bool emmc_wait_dat_ready(uint32_t timeout_ms = 200) { // см. emmc_wait_cmd_ready про таймаут
+    if (fault_tick(FAULT_SITE_SD_DAT)) return false;
     if (g_cntfrq == 0) {
         uint32_t t = 1000000;
         while (*emmc_reg(EMMC_STATUS_OFFSET) & EMMC_STATUS_DAT_INHIBIT) {
@@ -505,6 +512,7 @@ static bool emmc_wait_dat_ready(uint32_t timeout_ms = 200) { // см. emmc_wait_
 // пробе присутствия карты: она выполняется раз в секунду, и ждать на ней
 // по 600 мс значило бы держать драйвер занятым больше половины времени.
 static bool emmc_wait_irpt_bit(uint32_t bit, uint32_t timeout_ms = 600) {
+    if (fault_tick(FAULT_SITE_SD_IRPT)) return false;
     uint64_t timeout_ticks = ((uint64_t)timeout_ms * g_cntfrq) / 1000;
     uint64_t deadline = read_cntvct() + timeout_ticks;
     while (true) {
@@ -1354,9 +1362,29 @@ static bool fs_list_rights_cb(void* ctx_v, const char* name, bool is_dir, char o
     return true;
 }
 
+// pid клиента, чья отложенная капа лежит в VFS_PENDING_REPLY_SLOT.
+// 0 = слот пуст либо звонил сам root (у него бейджа нет).
+static seL4_Word g_vfs_client_pid = 0;
+
 static inline void blk_vfs_reply(seL4_MessageInfo_t info) {
+    // issuse.txt №82: клиент мог умереть, пока мы считали команду, и тогда
+    // root УЖЕ снял капу из нашего слота и ответил за нас (main.cpp,
+    // rescue_slot). Посылать в пустой слот нечего: ядро вызов отвергнет, но
+    // напечатает "Attempted to invoke a null cap" от нашего имени, и при
+    // разборе зависания эта строка уводит не туда.
+    if (!driver_state_reply_still_held()) return;
+    // Клиент умер, пока мы считали: ядро уже обнулило его отложенную капу.
+    // Посылать нечего — иначе ядро напечатает от нашего имени про null cap
+    // и разбор уйдёт искать дефект в драйвере (issuse.txt №82).
+    if (g_vfs_client_pid != 0 && driver_state_dead_client() == g_vfs_client_pid) {
+        driver_state_clear_dead_client();
+        driver_state_reply_held(false);
+        g_vfs_client_pid = 0;
+        return;
+    }
     seL4_Send(VFS_PENDING_REPLY_SLOT, info);
     seL4_CNode_Delete(SELF_CNODE_SLOT, VFS_PENDING_REPLY_SLOT, 8);
+    g_vfs_client_pid = 0;
     driver_state_reply_held(false); // слот снова пуст — спасать некого (см. common.h/DRIVER_STATE_WORD_REPLY_HELD)
 }
 
@@ -1409,6 +1437,11 @@ int main(int argc, char *argv[]) {
     // включено, сигнальная линия (пин 4) на 3.3 В, то есть 0.
     g_timer_ep = timer_ep;
     g_console_ep_early = console_ep; // см. blk_card_gone()
+    // Внесение отказов: ПОСЛЕ зоны чтения boot-параметров, потому что оно
+    // печатает баннер, а печать — это IPC-вызов, затирающий msg[] (эта
+    // ошибка в проекте уже случалась: CapFault на "капе" 135 оказался
+    // байтом собственной строки). В рабочей сборке вызов — пустышка.
+    fault_inject_init(console_ep, sys_puts);
     if (timer_ep != 0) {
         for (int k = 0; k < 2; k++) {
             uint32_t pin = k ? RPI_EXP_GPIO_SD_VDD : RPI_EXP_GPIO_SD_IO_1V8;
@@ -1422,6 +1455,10 @@ int main(int argc, char *argv[]) {
     }
     g_blk_liveness_ntfn = ipc->msg[BOOT_BLK_LIVENESS_NTFN_CAP]; // Фаза 3b, см. main.cpp
     g_cntfrq = read_cntfrq(); // ДО emmc_init() — emmc_wait_irpt_bit() уже использует g_cntfrq для таймаута
+    // Диагностика внесения отказов — ЗДЕСЬ, а не выше: печать пакует строку
+    // по байту на слово msg[], а до этой точки из того же буфера читались
+    // boot-параметры. В рабочей сборке вызов пустой.
+    fault_inject_report("blk_driver");
 
     if (my_ep == 0) {
         __assert_fail("FATAL: Null Capability #0 Detected!", __FILE__, __LINE__, __func__);
@@ -1572,6 +1609,13 @@ int main(int argc, char *argv[]) {
             g_exfat_log_quota_hit = false;
             sys_puts(console_ep, "[BLK] отказ в выделении места: процесс исчерпал свой предел (см. `access`/`users`).\n");
         }
+        // Удаление прошло, а место не вернулось (см. exfat_delete_file).
+        // Молчать нельзя: снаружи это "файл удалён, диск не освободился".
+        if (g_exfat_log_space_leak) {
+            g_exfat_log_space_leak = false;
+            sys_puts(console_ep, "[BLK] файл удалён, но место вернуть не удалось — кластеры остались занятыми.\n");
+            sys_puts(console_ep, "[BLK]   Вернёт `fsck -f` (см. MD/COMMANDS.md).\n");
+        }
         if (g_exfat_log_reserve_hit) {
             g_exfat_log_reserve_hit = false;
             sys_puts(console_ep, "[BLK] отказ в выделении места: свободно меньше резерва под root (20% тома).\n");
@@ -1584,6 +1628,7 @@ int main(int argc, char *argv[]) {
         }
         driver_state_parked(); // см. h/driver_state.h — с этой точки root вправе нас суспендить/переносить
         seL4_MessageInfo_t info = seL4_Recv(my_ep, &sender_badge);
+        fault_refresh(); // взвод отказов читаем ЗДЕСЬ: в горячем пути ожидания железа обращаться к общей странице нельзя (см. h/fault_inject.h)
         driver_state_busy();   // ДО любых ветвлений/continue ниже
 
         // Начало GPIO-драйвера (см. h/gpio.h) — гасим ACT LED здесь,
@@ -1693,6 +1738,13 @@ int main(int argc, char *argv[]) {
         // обратный порядок ("капа есть, признака нет") стоил бы
         // НЕСПАСЁННОГО клиента, то есть вечного зависания шелла. Для
         // механизма спасения быть чуть ретивее — безопасная сторона.
+        // Запоминаем, КОГО обслуживаем: при его смерти ядро обнулит
+        // отложенную капу, и ответ посылать будет некуда (issuse.txt №82,
+        // см. common.h/DRIVER_STATE_WORD_DEAD_CLIENT).
+        g_vfs_client_pid = sender_badge;
+        // Живой звонящий с этим номером доказывает, что метка смерти
+        // относилась к прошлому владельцу номера — снимаем.
+        if (driver_state_dead_client() == sender_badge) driver_state_clear_dead_client();
         driver_state_reply_held(true); // с этой точки root вправе забрать капу и ответить за нас
         seL4_CNode_SaveCaller(SELF_CNODE_SLOT, VFS_PENDING_REPLY_SLOT, 8);
 
@@ -1879,7 +1931,16 @@ int main(int argc, char *argv[]) {
             seL4_SetMR(2, (seL4_Word)rep.freed_clusters);
             seL4_SetMR(3, (seL4_Word)rep.bytes_per_cluster);
             seL4_SetMR(4, (seL4_Word)(rep.complete ? 1u : 0u));
-            blk_vfs_reply(seL4_MessageInfo_new(0, 0, 0, 5));
+            // Проверки целостности (2026-11-26): три числа, каждое из
+            // которых означает порчу, а не утечку места.
+            seL4_SetMR(5, (seL4_Word)rep.cross_links);
+            seL4_SetMR(6, (seL4_Word)rep.free_refs);
+            seL4_SetMR(7, (seL4_Word)rep.chain_mismatch);
+            // Строгая проверка метаданных: разобранные-но-негодные записи и
+            // наборы, не разобранные вовсе.
+            seL4_SetMR(8, (seL4_Word)rep.bad_entries);
+            seL4_SetMR(9, (seL4_Word)rep.bad_entry_sets);
+            blk_vfs_reply(seL4_MessageInfo_new(0, 0, 0, 10));
         }
         else if (cmd == 128) { // SYS_STAT — размер/каталог/существование
             char filename[256];

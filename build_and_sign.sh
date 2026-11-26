@@ -59,12 +59,45 @@ else
 fi
 
 # --- 3. Сборка (ninja) ---
+# ЗАПРЕТ НА ПОДПИСЬ ОБРАЗА С ВНЕСЕНИЕМ ОТКАЗОВ. Проверяется ДВАЖДЫ и
+# по-разному: сначала флаг в кэше (быстро), потом САМ АРТЕФАКТ на маркер
+# (после сборки, ниже). Второе важнее: флаг можно передать и мимо кэша, а
+# маркер в образе — это результат, а не намерение.
+# ЗАЧЕМ ВООБЩЕ: #ifdef защищает от чужого, но не от собственной
+# забывчивости. Прецедент в этом же проекте прямой —
+# WATCHDOG_AUTO_REBOOT_ENABLED остался false "на время JTAG" и забылся на
+# месяцы. Подписанный образ с врезками означал бы, что на карте лежит
+# система, которую можно заставить соврать root'у.
+if [ -f "$BUILD_DIR/CMakeCache.txt" ] && grep -q '^PSYCH_FAULT_INJECT:BOOL=ON' "$BUILD_DIR/CMakeCache.txt"; then
+    echo "!!! ОСТАНОВ: $BUILD_DIR собран с PSYCH_FAULT_INJECT=ON."
+    echo "    Такой образ НЕ подписывается и на карту не едет."
+    echo "    Образ с отказами собирается отдельно: ./build_fault_image.sh (каталог build-rpi4-fault),"
+    echo "    и заливается только в ОЗУ по JTAG."
+    echo "    Вернуть рабочую сборку: cmake -DPSYCH_FAULT_INJECT=OFF $BUILD_DIR"
+    exit 1
+fi
+
 echo "[3/6] ninja в $BUILD_DIR ..."
 if [ -f "$ROOT/.venv/bin/activate" ]; then
     # shellcheck disable=SC1091
     source "$ROOT/.venv/bin/activate"
 fi
 ( cd "$BUILD_DIR" && ninja )
+
+# Вторая половина запрета: спрашиваем АРТЕФАКТ, а не свою же команду
+# сборки. Маркер есть только в сборке с врезками (FAULT_BUILD_BANNER в
+# src/h/fault_inject.h), и образ содержит и ядро, и rootserver, и CPIO с
+# драйверами — то есть все места, где врезки могли бы оказаться.
+FAULT_MARK="ОБРАЗ С ВНЕСЕНИЕМ ОТКАЗОВ"
+for art in "$BUILD_DIR/images/sel4test-driver-image-arm-bcm2711" "$B/sel4test-driver" "$B/blk_driver" "$B/usb_driver" "$B/shell"; do
+    [ -f "$art" ] || continue
+    if grep -qa "$FAULT_MARK" "$art"; then
+        echo "!!! ОСТАНОВ: в артефакте есть маркер врезок отказов: $art"
+        echo "    Подписывать нельзя. Пересоберите рабочий образ: cmake -DPSYCH_FAULT_INJECT=OFF $BUILD_DIR && ninja -C $BUILD_DIR"
+        exit 1
+    fi
+done
+echo "[3/6] проверено: врезок внесения отказов в артефактах нет."
 
 # --- 4. Раскладка сырых (ещё не подписанных) артефактов под их итоговые
 # имена в load_chain/ ---

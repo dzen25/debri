@@ -8,6 +8,7 @@
 #include <sel4/sel4.h>
 #include "h/common.h"
 #include "h/driver_state.h"
+#include "h/fault_inject.h" // врезки отказов; в рабочей сборке — пустышки
 #include "h/fs_policy.h" // шаг 1 модели доступа: та же калитка прав, что у blk_driver
 #include "h/platform.h"
 #include "h/exfat.h"
@@ -1085,6 +1086,27 @@ static inline void note_port_status_change(const Trb &ev) {
 // событийный путь (через USB_EVENT_XHCI_IRQ) — уже после bring-up, в
 // главном цикле (см. main() ниже).
 static bool wait_command_completion(seL4_CPtr console_ep, uint64_t cmd_trb_paddr, uint32_t timeout_ms, uint8_t &completion_code, uint8_t &slot_id) {
+    // Врезка отказа: ровно то же, что видит драйвер при настоящем таймауте
+    // (отрицательный возврат, completion_code не трогаем — штатный путь
+    // таймаута ниже его тоже не выставляет). Отличие одно: отказ приходит
+    // СРАЗУ, не отстояв timeout_ms. Проверяется путь восстановления, а не
+    // длительность ожидания, и быстрый отказ честнее для вырванного кабеля.
+    // ВРЕЗКА ОТКЛЮЧЕНА, И ЭТО НЕ ЗАБЫТАЯ СТРОКА.
+    // Измерено 2026-11-27, по два проверенных прогона на каждый вариант:
+    // с живой fault_tick() здесь образ НЕ доживает до конца загрузки
+    // (usb_driver встаёт после опроса хаба, сторож перезагружает плату),
+    // с обнулённой — грузится. Разница между вариантами — два чтения
+    // статиков и ~512 байт в образе; семантически врезка безвредна.
+    // Значит дело не в ней, а в ХРУПКОСТИ bring-up'а xHCI к мелким
+    // возмущениям раскладки и таймингов. Это согласуется с тем, что уже
+    // записано про LOG_USB в platform.h: «221 строка на 115200 заметно
+    // меняет тайминги, а отказы здесь к ним чувствительны».
+    // Кампания про обрыв USB ВО ВРЕМЯ ОПЕРАЦИЙ, а не во время поднятия,
+    // поэтому правильное место врезки — путь данных
+    // (hardware_usb_rw_generic_read/write), но и он в том же бинарнике,
+    // то есть тоже сдвигает раскладку. Сначала — отдельная задача про
+    // хрупкость bring-up'а, см. issuse.txt.
+    // if (fault_tick(FAULT_SITE_USB_CMD)) return false;
     uint64_t deadline = read_cntvct() + (uint64_t)timeout_ms * g_cntfrq / 1000;
     int other_events = 0;
     uint32_t last_other_type = 0;
@@ -1243,6 +1265,8 @@ static bool uas_evt_cache_take(uint64_t addr, uint8_t &cc, uint32_t &res) {
 
 static bool wait_transfer_completion(seL4_CPtr console_ep, uint64_t trb_dev_addr, uint32_t timeout_ms,
                                       uint8_t &completion_code, uint32_t &residual_len) {
+    // ВРЕЗКА ОТКЛЮЧЕНА по той же причине, что у FAULT_SITE_USB_CMD выше.
+    // if (fault_tick(FAULT_SITE_USB_XFER)) return false;
     uint64_t deadline = read_cntvct() + (uint64_t)timeout_ms * g_cntfrq / 1000;
     int other_events = 0;
     uint32_t last_other_type = 0;
@@ -7748,9 +7772,29 @@ static bool fs_list_rights_cb(void* ctx_v, const char* name, bool is_dir, char o
     return true;
 }
 
+// pid клиента, чья отложенная капа лежит в VFS_PENDING_REPLY_SLOT.
+// 0 = слот пуст либо звонил сам root (у него бейджа нет).
+static seL4_Word g_vfs_client_pid = 0;
+
 static inline void usb_vfs_reply(seL4_MessageInfo_t info) {
+    // issuse.txt №82: клиент мог умереть, пока мы считали команду, и тогда
+    // root УЖЕ снял капу из нашего слота и ответил за нас (main.cpp,
+    // rescue_slot). Посылать в пустой слот нечего: ядро вызов отвергнет, но
+    // напечатает "Attempted to invoke a null cap" от нашего имени, и при
+    // разборе зависания эта строка уводит не туда.
+    if (!driver_state_reply_still_held()) return;
+    // Клиент умер, пока мы считали: ядро уже обнулило его отложенную капу.
+    // Посылать нечего — иначе ядро напечатает от нашего имени про null cap
+    // и разбор уйдёт искать дефект в драйвере (issuse.txt №82).
+    if (g_vfs_client_pid != 0 && driver_state_dead_client() == g_vfs_client_pid) {
+        driver_state_clear_dead_client();
+        driver_state_reply_held(false);
+        g_vfs_client_pid = 0;
+        return;
+    }
     seL4_Send(VFS_PENDING_REPLY_SLOT, info);
     seL4_CNode_Delete(SELF_CNODE_SLOT, VFS_PENDING_REPLY_SLOT, 8);
+    g_vfs_client_pid = 0;
     driver_state_reply_held(false); // слот снова пуст — спасать некого (см. common.h/DRIVER_STATE_WORD_REPLY_HELD)
 }
 
@@ -7833,6 +7877,7 @@ int main(int argc, char *argv[]) {
     }
     seL4_CPtr console_ep = ipc->msg[BOOT_CONSOLE_EP];
     g_console_ep = console_ep; // Milestone 7 — hardware_usb_read/write берут его отсюда (сигнатура block_read_fn фиксирована)
+    fault_inject_init(console_ep, sys_puts); // см. тот же вызов в blk_driver про порядок
     // Источником клавиатурного ввода консоли usb_driver назначает ROOT
     // (SYS_KBD_SET_SOURCE после каждого спавна/респавна) — сам он не
     // регистрируется. Почему — см. SYS_KBD_SET_SOURCE в common.h.
@@ -7861,6 +7906,10 @@ int main(int argc, char *argv[]) {
     g_uas_statring_paddr_base   = ipc->msg[BOOT_USB_UAS_STATRING_PADDR];
     g_uas_streams_paddr_base    = ipc->msg[BOOT_USB_UAS_STREAMS_PADDR];
     g_bounce_paddr_base         = ipc->msg[BOOT_USB_BOUNCE_PADDR];
+    // Диагностика внесения отказов — ПОСЛЕ всей зоны чтения boot-параметров
+    // (их тут двадцать пять, индексы 100+). В рабочей сборке вызов пустой.
+    fault_inject_report("usb_driver");
+
     // Фаза 15 — раскладываем базы на per-device paddr'ы, один раз, до
     // bring-up (см. struct UsbDeviceSlot/h/platform.h — страницы подряд,
     // idx-е по 4096 байт).
@@ -7908,6 +7957,18 @@ int main(int argc, char *argv[]) {
     // Печатаем реальные физические адреса колец ДО bring-up — если
     // окажутся >= 0xC0000000, это и есть причина: устройство не может
     // физически записать событие в нашу память.
+#ifdef PSYCH_FAULT_INJECT
+    // ФИЗИЧЕСКИЕ АДРЕСА КОЛЕЦ — БЕЗУСЛОВНО в сборке с внесением отказов.
+    // VL805 по dma-ranges видит только CPU-адреса ниже 0xC0000000 (см.
+    // длинный комментарий выше). normal_untyped в root'е растёт монотонно,
+    // поэтому ЛЮБОЙ рост образа сдвигает эти адреса вверх — а сборка с
+    // врезками больше рабочей на ~15 КБ. Если кольца окажутся за 3 ГиБ,
+    // устройство физически не сможет записать в них событие, и драйвер
+    // встанет на bring-up'е, что и наблюдается 3 раза из 3.
+    sys_puthex64(console_ep, "[FAULT] dcbaa_paddr   = ", g_dcbaa_paddr);
+    sys_puthex64(console_ep, "[FAULT] cmdring_paddr = ", g_cmdring_paddr);
+    sys_puthex64(console_ep, "[FAULT] evtring_paddr = ", g_evtring_paddr);
+#endif
     if (LOG_USB) sys_puthex64(console_ep, "[USB]   DIAG dcbaa_paddr   = ", g_dcbaa_paddr);
     if (LOG_USB) sys_puthex64(console_ep, "[USB]   DIAG cmdring_paddr = ", g_cmdring_paddr);
     if (LOG_USB) sys_puthex64(console_ep, "[USB]   DIAG evtring_paddr = ", g_evtring_paddr);
@@ -8004,6 +8065,13 @@ int main(int argc, char *argv[]) {
             sys_puts(console_ep, "[USB] отказ в выделении места: процесс исчерпал свой предел (см. `access`/`users`).\n");
         }
         // Шаг 1: резерв под root — тоже отдельная причина, не "диск полон".
+        // Удаление прошло, а место не вернулось (см. exfat_delete_file).
+        // Молчать нельзя: снаружи это "файл удалён, диск не освободился".
+        if (g_exfat_log_space_leak) {
+            g_exfat_log_space_leak = false;
+            sys_puts(console_ep, "[USB] файл удалён, но место вернуть не удалось — кластеры остались занятыми.\n");
+            sys_puts(console_ep, "[USB]   Вернёт `fsck -f` (см. MD/COMMANDS.md).\n");
+        }
         if (g_exfat_log_reserve_hit) {
             g_exfat_log_reserve_hit = false;
             sys_puts(console_ep, "[USB] отказ в выделении места: свободно меньше резерва под root (20% тома).\n");
@@ -8016,6 +8084,7 @@ int main(int argc, char *argv[]) {
         driver_state_step(USB_STEP_IDLE); // в логе watchdog'а видно, что драйвер именно простаивает
         driver_state_parked(); // см. h/driver_state.h — с этой точки root вправе нас суспендить/переносить
         seL4_MessageInfo_t info = seL4_Recv(usb_cmd_ep, &badge);
+        fault_refresh(); // взвод отказов читаем ЗДЕСЬ: в горячем пути ожидания железа обращаться к общей странице нельзя (см. h/fault_inject.h)
         driver_state_busy();   // ДО любых ветвлений/continue ниже
         // Root мог сбросить шину, пока мы не отвечали на IPC, и не сумел
         // предупредить нас штатным способом. Предупреждение ждёт нас в
@@ -8629,6 +8698,13 @@ int main(int argc, char *argv[]) {
         // обратный порядок ("капа есть, признака нет") стоил бы
         // НЕСПАСЁННОГО клиента, то есть вечного зависания шелла. Для
         // механизма спасения быть чуть ретивее — безопасная сторона.
+        // Запоминаем, КОГО обслуживаем: при его смерти ядро обнулит
+        // отложенную капу, и ответ посылать будет некуда (issuse.txt №82,
+        // см. common.h/DRIVER_STATE_WORD_DEAD_CLIENT).
+        g_vfs_client_pid = badge;   // в usb_driver бейдж называется badge
+        // Живой звонящий с этим номером доказывает, что метка смерти
+        // относилась к прошлому владельцу номера — снимаем.
+        if (driver_state_dead_client() == badge) driver_state_clear_dead_client();
         driver_state_reply_held(true); // с этой точки root вправе забрать капу и ответить за нас
         seL4_CNode_SaveCaller(SELF_CNODE_SLOT, VFS_PENDING_REPLY_SLOT, 8);
 
@@ -8905,7 +8981,16 @@ int main(int argc, char *argv[]) {
             seL4_SetMR(2, (seL4_Word)rep.freed_clusters);
             seL4_SetMR(3, (seL4_Word)rep.bytes_per_cluster);
             seL4_SetMR(4, (seL4_Word)(rep.complete ? 1u : 0u));
-            usb_vfs_reply(seL4_MessageInfo_new(0, 0, 0, 5));
+            // Проверки целостности (2026-11-26): три числа, каждое из
+            // которых означает порчу, а не утечку места.
+            seL4_SetMR(5, (seL4_Word)rep.cross_links);
+            seL4_SetMR(6, (seL4_Word)rep.free_refs);
+            seL4_SetMR(7, (seL4_Word)rep.chain_mismatch);
+            // Строгая проверка метаданных: разобранные-но-негодные записи и
+            // наборы, не разобранные вовсе.
+            seL4_SetMR(8, (seL4_Word)rep.bad_entries);
+            seL4_SetMR(9, (seL4_Word)rep.bad_entry_sets);
+            usb_vfs_reply(seL4_MessageInfo_new(0, 0, 0, 10));
         }
         else if (cmd == 128) { // SYS_STAT — размер/каталог/существование
             char filename[256]; // issuse.txt №42

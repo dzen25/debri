@@ -90,6 +90,40 @@ bool     g_exfat_log_write_lost = false;
 constexpr int EXFAT_NAME_MAX_BYTES = 255;  // UTF-8, без нуля
 constexpr int EXFAT_NAME_MAX_UNITS = 255;  // UTF-16, предел самой спеки
 
+// === СТРОГАЯ ПРОВЕРКА МЕТАДАННЫХ ПРИ ЧТЕНИИ (2026-11-26) ===
+//
+// Зачем. До этого разбор записи каталога принимал на веру ВСЁ, что лежит на
+// диске: FirstCluster, DataLength, NameLength, SecondaryCount. Защита была
+// только на уровне доступа к носителю — cluster_to_sector() и fat_get_entry()
+// подменяют кластер вне кучи на корневой (issuse.txt №39), то есть за том не
+// уходят. Но это значит, что ИСПОРЧЕННАЯ запись каталога не отвергалась, а
+// молча отдавала ЧУЖИЕ данные как содержимое файла. Для системы, где по
+// содержимому файла решается, чей это файл и что исполнять, это хуже отказа.
+//
+// Что теперь. Набор записей проверяется целиком, и у exFAT для этого есть
+// штатное средство — SetChecksum в самой записи 0x85 (его считает и наш
+// писатель, см. exfat_write_entry_set_at). Плюс согласованность полей между
+// собой и с геометрией тома. Запись, не прошедшая проверку, НЕ исчезает —
+// она помечается подозрительной: ls её показывает, fsck считает, но открыть,
+// прочитать, дописать или переименовать её нельзя (exfat_dir_scan её не
+// отдаёт), а rm помечает её удалённой БЕЗ освобождения данных — освобождать
+// по испорченному FirstCluster значило бы отдать чужие кластеры.
+enum ExfatSuspect : uint8_t {
+    EXFAT_SUSPECT_OK        = 0,
+    EXFAT_SUSPECT_CHECKSUM  = 1, // SetChecksum не сошёлся — набор порван
+    EXFAT_SUSPECT_SECONDARY = 2, // SecondaryCount вне 1..18
+    EXFAT_SUSPECT_NAMELEN   = 3, // NameLength не бьётся с числом записей 0xC1
+    EXFAT_SUSPECT_CLUSTER   = 4, // FirstCluster вне кучи (или 0 при непустой длине)
+    EXFAT_SUSPECT_EXTENT    = 5, // смежный пробег по длине выходит за том
+    EXFAT_SUSPECT_DIRLEN    = 6, // длина каталога не кратна кластеру либо нулевая
+};
+// Наборы, которые не удалось разобрать ВООБЩЕ (0x85 без 0xC0, обрыв на
+// 0xC1, SecondaryCount-мусор). Такой набор пропускается — он и раньше
+// пропускался (issuse.txt №40), но молча. Считает их fsck: кластеры такого
+// набора при обходе не помечаются и выглядят висящими, поэтому освобождать
+// место при ненулевом счётчике НЕЛЬЗЯ.
+uint32_t g_exfat_bad_entry_sets = 0;
+
 // Один код-поинт в UTF-8. Возвращает число байт или 0, если не влезает.
 static int utf8_put(uint32_t cp, char* out, int space) {
     if (cp < 0x80)        { if (space < 1) return 0; out[0] = (char)cp; return 1; }
@@ -507,6 +541,10 @@ struct ExfatDirEntry {
     uint64_t data_length;
     bool no_fat_chain;
     int secondary_count;
+    // 0 = запись прошла все проверки; иначе код ExfatSuspect (см. выше).
+    // Поле заполняется ВСЕГДА, got_entry при подозрении тоже true — чтобы ls
+    // показал испорченную запись, а не сделал вид, что файла нет.
+    uint8_t suspect;
     // Курсор, указывающий на ПЕРВУЮ (0x85) запись набора — снимок ДО каких-
     // либо продвижений для этой записи. Нужен Этапу B (delete/rename/
     // перезапись на месте), чтобы физически найти и отредактировать/
@@ -523,6 +561,7 @@ static bool exfat_next_dir_entry(DirCursor* cur, ExfatDirEntry* out) {
     out->got_entry = false;
     out->end_of_dir = false;
     out->has_lossy_chars = false;
+    out->suspect = EXFAT_SUSPECT_OK;
     while (true) {
         uint8_t* slot = dir_cursor_current(cur);
         if (!slot) { out->end_of_dir = true; return false; }
@@ -536,6 +575,22 @@ static bool exfat_next_dir_entry(DirCursor* cur, ExfatDirEntry* out) {
 
         DirCursor entry_start_snapshot = *cur; // cur ещё указывает НА эту 0x85-запись
         uint8_t secondary_count = slot[1];
+        // SetChecksum считаем по ХОДУ обхода набора: держать весь набор в
+        // памяти не нужно, а другого способа заметить порванный набор у
+        // exFAT нет (журнала нет, дублей записи нет).
+        uint16_t sum_stored = (uint16_t)(slot[2] | (slot[3] << 8));
+        uint16_t sum_calc = 0;
+        for (int i = 0; i < 32; i++) {
+            if (i == 2 || i == 3) continue; // само поле в сумму не входит
+            sum_calc = (uint16_t)(((sum_calc << 15) | (sum_calc >> 1)) + slot[i]);
+        }
+        // SecondaryCount-мусор отвергаем ДО продвижения курсора: иначе обход
+        // пошёл бы вперёд на 254 слота по заведомо испорченному числу.
+        if (secondary_count < 1 || secondary_count > 18) {
+            g_exfat_bad_entry_sets++;
+            if (!dir_cursor_advance(cur)) { out->end_of_dir = true; return false; }
+            continue;
+        }
         uint16_t attrs = (uint16_t)(slot[4] | (slot[5] << 8));
         uint32_t mtime_raw = (uint32_t)slot[12] | ((uint32_t)slot[13] << 8)
                            | ((uint32_t)slot[14] << 16) | ((uint32_t)slot[15] << 24);
@@ -550,7 +605,8 @@ static bool exfat_next_dir_entry(DirCursor* cur, ExfatDirEntry* out) {
         // досканирует вперёд байт за байтом — тот же путь, что уже
         // обрабатывает entry_type != 0x85 ниже).
         if (!se) { out->end_of_dir = true; return false; } // курсор реально кончился — это честный конец
-        if (se[0] != 0xC0) continue; // повреждённый набор записей — пропускаем, не конец каталога
+        if (se[0] != 0xC0) { g_exfat_bad_entry_sets++; continue; } // повреждённый набор записей — пропускаем, не конец каталога
+        for (int i = 0; i < 32; i++) sum_calc = (uint16_t)(((sum_calc << 15) | (sum_calc >> 1)) + se[i]);
 
         uint8_t name_length = se[3];
         uint32_t first_cluster = (uint32_t)se[20] | ((uint32_t)se[21] << 8) | ((uint32_t)se[22] << 16) | ((uint32_t)se[23] << 24);
@@ -575,6 +631,7 @@ static bool exfat_next_dir_entry(DirCursor* cur, ExfatDirEntry* out) {
             uint8_t* ne = dir_cursor_current(cur);
             if (!ne) { exhausted = true; break; }
             if (ne[0] != 0xC1) { corrupted = true; break; }
+            for (int i = 0; i < 32; i++) sum_calc = (uint16_t)(((sum_calc << 15) | (sum_calc >> 1)) + ne[i]);
             for (int ci = 0; ci < 15 && u16n < (int)name_length && u16n < EXFAT_NAME_MAX_UNITS; ci++) {
                 uint16_t code = (uint16_t)(ne[2 + ci * 2] | (ne[2 + ci * 2 + 1] << 8));
                 if (code == 0) continue; // хвостовое заполнение записи нулями
@@ -608,11 +665,47 @@ static bool exfat_next_dir_entry(DirCursor* cur, ExfatDirEntry* out) {
         out->name_len = name_len_out;
 
         if (exhausted) { out->end_of_dir = true; return false; }
-        if (corrupted) continue; // issuse.txt №40 — пропускаем битый набор записей, не конец каталога
+        if (corrupted) { g_exfat_bad_entry_sets++; continue; } // issuse.txt №40 — пропускаем битый набор записей, не конец каталога
 
         bool advanced = dir_cursor_advance(cur); // не критично, если false — следующий вызов увидит end_of_dir
 
         (void)advanced;
+
+        // === ПРОВЕРКИ. Порядок от самой общей к частной: сумма накрывает
+        // любое расхождение в наборе, остальные объясняют, ЧТО именно не
+        // сходится, когда сумма случайно совпала (один шанс на 65536) или
+        // когда запись записана целиком, но с бессмысленными полями.
+        EXFAT_Instance* vfs = cur->fs;
+        uint32_t bpc = vfs ? (EXFAT_SECTOR_SIZE << vfs->sectors_per_cluster_shift) : 0;
+        uint32_t last_clus = (vfs && vfs->cluster_count) ? vfs->cluster_count + 1 : 0;
+        uint8_t suspect = EXFAT_SUSPECT_OK;
+        if (sum_calc != sum_stored) {
+            suspect = EXFAT_SUSPECT_CHECKSUM;
+        } else if (name_length == 0 || (int)name_length > 15 * (secondary_count - 1)
+                   || u16n != (int)name_length) {
+            // Имя короче или длиннее заявленного — набор собран не из тех
+            // записей, которым он принадлежит.
+            suspect = EXFAT_SUSPECT_NAMELEN;
+        } else if (data_length == 0) {
+            // Пустой файл: по спеке FirstCluster обязан быть нулём. Непустой
+            // кластер при нулевой длине — признак недописанной правки.
+            if (first_cluster != 0) suspect = EXFAT_SUSPECT_CLUSTER;
+        } else if (first_cluster < 2 || last_clus == 0 || first_cluster > last_clus) {
+            suspect = EXFAT_SUSPECT_CLUSTER;
+        } else if (no_chain && bpc) {
+            // Смежный пробег считаем по длине и требуем, чтобы он целиком
+            // лежал в куче: иначе чтение хвоста такого файла упёрлось бы в
+            // подмену кластера на корневой и отдало чужое.
+            uint64_t need = (data_length + bpc - 1) / bpc;
+            if (need == 0 || need > (uint64_t)(last_clus - first_cluster + 1)) suspect = EXFAT_SUSPECT_EXTENT;
+        }
+        if (suspect == EXFAT_SUSPECT_OK && (attrs & 0x10) != 0 && bpc) {
+            // Каталог занимает целое число кластеров — ровно это и означает
+            // его DataLength. Дробная длина сломала бы обход слотов.
+            if (data_length == 0 || (data_length % bpc) != 0) suspect = EXFAT_SUSPECT_DIRLEN;
+        }
+        out->suspect = suspect;
+
         out->got_entry = true;
         out->is_dir = (attrs & 0x10) != 0;
         out->attrs = attrs;
@@ -634,6 +727,7 @@ struct ExfatSlot {
     uint64_t data_length;
     bool no_fat_chain;
     int secondary_count;
+    uint8_t suspect;       // код ExfatSuspect; обычный поиск такие не отдаёт
     DirCursor entry_start; // см. комментарий у ExfatDirEntry::entry_start
 };
 
@@ -898,8 +992,12 @@ static void file_loc_store(EXFAT_Instance* fs, const char* path, uint32_t parent
 // upcase тома мы не читаем, поэтому "Файл.txt" и "файл.txt" для нас
 // разные имена. Это осознанное ограничение, а не недосмотр — тот же
 // фолд применяет и exfat_name_hash_u16(), так что поиск и хеш согласованы.
+// allow_suspect: по умолчанию подозрительные записи (см. ExfatSuspect) НЕ
+// отдаются — для всех путей, которые потом читают или пишут данные, это
+// отказ "файла нет", и он правильный: отдать чужие кластеры хуже. true
+// передаёт ТОЛЬКО удаление: иначе испорченную запись было бы нечем убрать.
 static bool exfat_dir_scan(EXFAT_Instance* fs, uint32_t dir_cluster, bool dir_no_chain, uint64_t dir_len,
-                            const char* target_name, ExfatSlot* out) {
+                            const char* target_name, ExfatSlot* out, bool allow_suspect = false) {
     out->found = false;
     int target_len = my_strlen(target_name);
 
@@ -914,6 +1012,7 @@ static bool exfat_dir_scan(EXFAT_Instance* fs, uint32_t dir_cluster, bool dir_no
         // исходные Unicode-имена могут схлопнуться в одинаковую '?'-
         // строку, совпадение по ней рискует попасть не в тот файл.
         if (e.has_lossy_chars) continue;
+        if (e.suspect != EXFAT_SUSPECT_OK && !allow_suspect) continue;
         bool match = true;
         for (int i = 0; i < target_len; i++) {
             if (ascii_upcase(e.name[i]) != ascii_upcase(target_name[i])) { match = false; break; }
@@ -926,6 +1025,7 @@ static bool exfat_dir_scan(EXFAT_Instance* fs, uint32_t dir_cluster, bool dir_no
             out->data_length = e.data_length;
             out->no_fat_chain = e.no_fat_chain;
             out->secondary_count = e.secondary_count;
+            out->suspect = e.suspect;
             out->entry_start = e.entry_start;
             return true;
         }
@@ -1106,10 +1206,41 @@ static int exfat_fmt_mtime(uint32_t ts, char* out) {
     return n;
 }
 
+// Метка в листинге для записи, не прошедшей строгую проверку. Такую запись
+// НЕЛЬЗЯ ни открыть, ни прочитать (exfat_dir_scan её не отдаёт), но скрывать
+// её из ls нельзя тем более: иначе файл просто "исчезает" без объяснения.
+// cap — РАЗМЕР БУФЕРА, и он тут не для красоты. Первая версия принимала
+// только указатель, а вызывающие объявляли char[24] — тогда как самая
+// длинная метка " <битая:кластер>" занимает 28 байт: кириллица в UTF-8 по
+// два байта на знак. То есть код, написанный ДЛЯ испорченного тома, сам
+// переполнял стек ровно на испорченном томе, где его и зовут. Теперь длина
+// ограничивается явно, а вызывающие передают sizeof().
+static int exfat_fmt_suspect(uint8_t suspect, char* out, int cap) {
+    const char* w = nullptr;
+    switch (suspect) {
+        case EXFAT_SUSPECT_CHECKSUM:  w = " <битая:сумма>";   break;
+        case EXFAT_SUSPECT_SECONDARY: w = " <битая:состав>";  break;
+        case EXFAT_SUSPECT_NAMELEN:   w = " <битая:имя>";     break;
+        case EXFAT_SUSPECT_CLUSTER:   w = " <битая:кластер>"; break;
+        case EXFAT_SUSPECT_EXTENT:    w = " <битая:пробег>";  break;
+        case EXFAT_SUSPECT_DIRLEN:    w = " <битая:длина>";   break;
+        default: break;
+    }
+    if (cap <= 0) return 0;
+    out[0] = '\0';
+    if (w == nullptr) return 0;
+    int n = 0;
+    while (w[n] != '\0' && n < cap - 1) { out[n] = w[n]; n++; }
+    out[n] = '\0';
+    return n;
+}
+
 bool exfat_format_dir_listing(EXFAT_Instance* fs, uint32_t dir_cluster, char* out_buffer, uint32_t max_len,
                               const ExfatListOpts* opts) {
     out_buffer[0] = '\0';
-    if (max_len < 300) return false;
+    // Запас 400, а не 300: к самому длинному имени (255 Б) теперь может
+    // добавиться метка битой записи, и прежнего запаса хватало впритык.
+    if (max_len < 400) return false;
     if (max_len > EXFAT_MAX_IO_CHUNK) max_len = EXFAT_MAX_IO_CHUNK;
 
     bool no_chain; uint64_t len;
@@ -1127,7 +1258,7 @@ bool exfat_format_dir_listing(EXFAT_Instance* fs, uint32_t dir_cluster, char* ou
 
     ExfatDirEntry e;
     while (exfat_next_dir_entry(&cur, &e)) {
-        if (offset > max_len - 300) { truncated = true; break; }
+        if (offset > max_len - 400) { truncated = true; break; }
 
         if (opts != nullptr && opts->long_format) {
             // Формат: "d rw- 12.4M 2026-11-20 16:30 имя". Права первыми —
@@ -1163,6 +1294,8 @@ bool exfat_format_dir_listing(EXFAT_Instance* fs, uint32_t dir_cluster, char* ou
             my_strcpy(staging + offset, ts); offset += tn;
             staging[offset++] = ' ';
             my_strcpy(staging + offset, e.name); offset += my_strlen(e.name);
+            { char mk[48]; int mkn = exfat_fmt_suspect(e.suspect, mk, (int)sizeof(mk));
+              if (mkn > 0) { my_strcpy(staging + offset, mk); offset += (uint32_t)mkn; } }
             my_strcpy(staging + offset, "\n"); offset += 1;
             continue;
         }
@@ -1191,6 +1324,8 @@ bool exfat_format_dir_listing(EXFAT_Instance* fs, uint32_t dir_cluster, char* ou
             my_strcpy(staging + offset, size_str); offset += my_strlen(size_str);
             my_strcpy(staging + offset, " bytes)"); offset += 7;
         }
+        { char mk[48]; int mkn = exfat_fmt_suspect(e.suspect, mk, (int)sizeof(mk));
+          if (mkn > 0) { my_strcpy(staging + offset, mk); offset += (uint32_t)mkn; } }
         my_strcpy(staging + offset, "\n"); offset += 1;
     }
 
@@ -1854,18 +1989,40 @@ constexpr int EXFAT_FSCK_DIR_STACK = 64;
 
 static uint8_t g_fsck_window[EXFAT_FSCK_WINDOW_BYTES];
 
+// ВТОРОЕ ОКНО: «этот кластер обход уже отмечал». Нужно, чтобы различить три
+// разных случая, которые в одном окне выглядят одинаково (бит погашен):
+//   * бит был занят и мы его погасили — норма;
+//   * бит УЖЕ был погашен нами — кластер достижим ДВАЖДЫ, то есть
+//     ПЕРЕКРЁСТНАЯ ССЫЛКА: два файла делят одни данные. Запись в один
+//     портит другой, а удаление одного с возвратом места убивает живой
+//     файл. Самое опасное, что бывает с exFAT без журнала, и именно это
+//     оставляет обрыв питания на переименовании (порядок «новая запись ->
+//     удалить старую» ничего не теряет, но даёт два имени на одни кластеры);
+//   * бит не был занят вовсе, а запись каталога на него ссылается — значит
+//     файл указывает на СВОБОДНЫЙ кластер, который любая следующая запись
+//     выдаст другому файлу. Тоже порча, только отложенная.
+static uint8_t g_fsck_seen[EXFAT_FSCK_WINDOW_BYTES];
+
 struct FsckWalkCtx {
     EXFAT_Instance* fs;
     uint32_t lo, hi;
     bool complete;
     uint32_t reachable;
+    uint32_t cross_links;   // кластер достижим больше одного раза
+    uint32_t free_refs;     // ссылка на кластер, не занятый в битовой карте
+    uint32_t chain_mismatch;// длина цепочки не совпала с длиной файла
+    uint32_t bad_entries;   // записи, не прошедшие строгую проверку (ExfatSuspect)
 };
 
 static void fsck_mark(FsckWalkCtx* w, uint32_t cluster) {
     w->reachable++;
     if (cluster < w->lo || cluster >= w->hi) return;
     uint32_t bit = cluster - w->lo;
-    g_fsck_window[bit / 8] = (uint8_t)(g_fsck_window[bit / 8] & ~(1u << (bit % 8)));
+    uint8_t mask = (uint8_t)(1u << (bit % 8));
+    if (g_fsck_seen[bit / 8] & mask) { w->cross_links++; return; }
+    g_fsck_seen[bit / 8] = (uint8_t)(g_fsck_seen[bit / 8] | mask);
+    if ((g_fsck_window[bit / 8] & mask) == 0) { w->free_refs++; return; }
+    g_fsck_window[bit / 8] = (uint8_t)(g_fsck_window[bit / 8] & ~mask);
 }
 
 static void fsck_mark_chain(FsckWalkCtx* w, uint32_t first, bool no_fat_chain, uint64_t data_length) {
@@ -1885,9 +2042,18 @@ static void fsck_mark_chain(FsckWalkCtx* w, uint32_t first, bool no_fat_chain, u
         fsck_mark(w, c);
         if (++steps > fs->cluster_count) { w->complete = false; return; }
         uint32_t next = fat_get_entry(fs, c);
-        if (!exfat_cluster_has_next(next)) return;
+        if (!exfat_cluster_has_next(next)) break;
         if (next >= fs->cluster_count + 2) { w->complete = false; return; }
         c = next;
+    }
+    // ДЛИНА ЦЕПОЧКИ ПРОТИВ ДЛИНЫ ФАЙЛА. Цепочка короче — файл «читается» за
+    // пределы своих данных; длиннее — хвост занят никем не используемым
+    // местом, которое при этом достижимо и потому не считается висящим.
+    // Сверять надо здесь: только тут известны оба числа.
+    {
+        uint64_t want = (data_length + bytes_per_cluster - 1) / bytes_per_cluster;
+        if (want == 0) want = 1;
+        if ((uint64_t)steps != want) w->chain_mismatch++;
     }
 }
 
@@ -1928,6 +2094,12 @@ static void fsck_walk_tree(FsckWalkCtx* w) {
         e.end_of_dir = false;
         while (exfat_next_dir_entry(&cur, &e)) {
             if (!e.got_entry) break;
+            if (e.suspect != EXFAT_SUSPECT_OK) {
+                // Цепочку подозрительной записи всё равно помечаем: её
+                // кластеры заняты в битмапе, и без пометки они выглядели бы
+                // висящими — а освобождать их нельзя, пока не ясно, чьи они.
+                w->bad_entries++;
+            }
             if (e.first_cluster >= 2) fsck_mark_chain(w, e.first_cluster, e.no_fat_chain, e.data_length);
             if (e.is_dir && e.first_cluster >= 2) {
                 if (sp >= EXFAT_FSCK_DIR_STACK) { w->complete = false; continue; }
@@ -1966,15 +2138,35 @@ bool exfat_fsck(EXFAT_Instance* fs, bool do_free, ExfatFsckReport* rep) {
         if (!complete) break;
         for (uint32_t i = need_bytes; i < EXFAT_FSCK_WINDOW_BYTES; i++) g_fsck_window[i] = 0;
 
+        for (uint32_t i = 0; i < EXFAT_FSCK_WINDOW_BYTES; i++) g_fsck_seen[i] = 0;
+
         FsckWalkCtx w;
         w.fs = fs; w.lo = lo; w.hi = hi; w.complete = true; w.reachable = 0;
+        w.cross_links = 0; w.free_refs = 0; w.chain_mismatch = 0; w.bad_entries = 0;
+        if (lo == 2) g_exfat_bad_entry_sets = 0; // дерево обходится заново на КАЖДОЕ окно битмапа
         fsck_walk_tree(&w);
         if (!w.complete) complete = false;
+        rep->cross_links    += w.cross_links;
+        rep->free_refs      += w.free_refs;
+        rep->chain_mismatch += w.chain_mismatch;
+        // Записи каталога, в отличие от кластеров, не делятся по окнам: дерево
+        // обходится ЦЕЛИКОМ на каждое окно, поэтому берём счёт одного обхода,
+        // а не сумму — иначе число умножилось бы на количество окон.
+        if (lo == 2) { rep->bad_entries = w.bad_entries; rep->bad_entry_sets = g_exfat_bad_entry_sets; }
+
+        // ОСВОБОЖДАТЬ ПРИ ЛЮБОЙ НАЙДЕННОЙ АНОМАЛИИ НЕЛЬЗЯ, и это правило
+        // шире, чем «обход полный». Перекрёстная ссылка или ссылка на
+        // свободный кластер означают, что картина достижимости уже не та,
+        // которой можно верить: висящим может оказаться кластер, который
+        // на самом деле нужен живому файлу. Сначала человек разбирается,
+        // потом освобождает.
+        bool sane = (rep->cross_links == 0 && rep->free_refs == 0 && rep->chain_mismatch == 0
+                     && rep->bad_entries == 0 && rep->bad_entry_sets == 0);
 
         for (uint32_t bit = 0; bit < hi - lo; bit++) {
             if ((g_fsck_window[bit / 8] & (1u << (bit % 8))) == 0) continue;
             rep->orphan_clusters++;
-            if (do_free && complete) {
+            if (do_free && complete && sane) {
                 if (bitmap_set_bit(fs, lo + bit, false)) rep->freed_clusters++;
                 else complete = false;
             }
@@ -2068,6 +2260,7 @@ static bool bitmap_try_alloc_at(EXFAT_Instance* fs, uint32_t first_cluster, uint
 // кластерам несколько (дописывание, поток, создание каталога), и проверка
 // "перед командой" пропустила бы часть из них.
 static bool g_request_privileged = true;
+bool g_exfat_log_space_leak = false;
 bool g_exfat_log_reserve_hit = false;
 
 void exfat_set_request_privileged(bool privileged) { g_request_privileged = privileged; }
@@ -2426,6 +2619,30 @@ static uint16_t exfat_name_hash_u16(const uint16_t* units, int n) {
 // "на месте" (перезапись существующей записи без изменения имени).
 static bool exfat_write_entry_set_at(DirCursor start_cursor, const char* name, uint16_t attrs,
                                       uint32_t first_cluster, uint64_t data_length, bool no_fat_chain) {
+    // === БАРЬЕР «ДАННЫЕ ПЕРЕД ДЛИНОЙ» ===
+    //
+    // НАЙДЕНО ТЕСТОМ ВНЕЗАПНОГО ОТКЛЮЧЕНИЯ 2026-11-26 (цикл 2, блок 7680):
+    // после обрыва ВНУТРИ видимой длины файла оказался чужой блок — целый,
+    // с верной суммой, но с номером другой позиции. То есть длина дошла до
+    // носителя раньше данных, которые она покрывает.
+    //
+    // Как это получалось. Последний, неполный сектор данных живёт в ОЗУ
+    // (TailSectorCache), а длина в записи каталога — отложенная
+    // (FileLocCache::entry_dirty). Сброс длины делает file_loc_flush_entry(),
+    // и его зовёт dir_cursor_init() — то есть ЛЮБОЙ обход каталога (ls,
+    // открытие соседнего файла, поиск) во время дописывания. Хвостовой
+    // сектор при этом не сбрасывался: на носителе оставались старые байты
+    // того же физического сектора — от предыдущего файла или предыдущего
+    // прогона.
+    //
+    // Почему барьер именно здесь. Это ЕДИНСТВЕННАЯ точка, через которую
+    // проходит любая запись длины в каталог, — значит, инвариант
+    // «на носителе длина никогда не покрывает ненаписанные данные»
+    // держится одним условием, а не договорённостью между пятью путями.
+    // Отказ сброса хвоста — отказ и всей правки записи: записать большую
+    // длину поверх потерянного сектора значило бы узаконить порчу.
+    if (!tail_cache_flush()) return false;
+
     // issuse.txt №39 — на диск имя едет в UTF-16LE, а длина в поле
     // NameLength и число записей 0xC1 считаются в ЮНИТАХ, не в байтах
     // UTF-8. Для латиницы это ровно прежние числа; для не-ASCII прежний
@@ -3325,10 +3542,42 @@ bool exfat_delete_file(EXFAT_Instance* fs, const char* path) {
     resolve_dir_extent(fs, parent_clus, &parent_no_chain, &parent_len);
 
     ExfatSlot slot;
-    if (!exfat_dir_scan(fs, parent_clus, parent_no_chain, parent_len, basename, &slot) || !slot.found) return false;
+    // allow_suspect=true: испорченную запись обязано быть чем убрать, иначе
+    // она висит в каталоге навсегда (обычный поиск её не отдаёт).
+    if (!exfat_dir_scan(fs, parent_clus, parent_no_chain, parent_len, basename, &slot, true) || !slot.found) return false;
 
-    free_slot_data(fs, slot);
-    return exfat_mark_entry_deleted(slot.entry_start, slot.secondary_count);
+    if (slot.suspect != EXFAT_SUSPECT_OK) {
+        // Данные такой записи НЕ освобождаем: её FirstCluster/DataLength не
+        // прошли проверку, и освобождение по ним вернуло бы в свободные
+        // кластеры ЧУЖОГО файла. Имя убираем, место подберёт fsck — он
+        // считает достижимость по всему тому, а не по одной записи.
+        if (!exfat_mark_entry_deleted(slot.entry_start, slot.secondary_count)) return false;
+        g_exfat_log_space_leak = true;
+        return true;
+    }
+
+    // ПОРЯДОК КРИТИЧЕН И ВЫБРАН ТАК СОЗНАТЕЛЬНО.
+    // 1) СНАЧАЛА убираем ИМЯ — это фиксация в пространстве имён: с этого
+    //    момента файла нет, и никто не может прийти по нему к данным.
+    // 2) ПОТОМ возвращаем место. Обрыв питания между шагами оставляет
+    //    висящие кластеры — ровно то, что чинит exfat_fsck(), то есть
+    //    утечку МЕСТА, а не потерю данных.
+    // Обратный порядок (сначала освободить) дал бы на обрыве запись
+    // каталога, указывающую на СВОБОДНЫЕ кластеры: их тут же занял бы
+    // следующий файл, и два файла поделили бы одни данные — перекрёстная
+    // ссылка на живое. Утечка места дешевле порчи данных.
+    if (!exfat_mark_entry_deleted(slot.entry_start, slot.secondary_count)) return false;
+    // ДО ЭТОЙ ПРАВКИ МЕСТО НЕ ВОЗВРАЩАЛОСЬ ВООБЩЕ (найдено аудитом
+    // 2026-11-26): удаление трогало только запись каталога, и `df` показывал
+    // место занятым до ручного `fsck`. Комментарий выше в этой же функции
+    // при этом утверждал обратное — то есть расхождение кода и описания
+    // жило в одном экране текста.
+    if (!free_slot_data(fs, slot)) {
+        // Место не вернулось — молчать нельзя: снаружи это выглядит как
+        // "файл удалён, а диск не освободился". Чинится `fsck`.
+        g_exfat_log_space_leak = true;
+    }
+    return true;
 }
 
 bool exfat_rename_file(EXFAT_Instance* fs, const char* old_path, const char* new_path) {

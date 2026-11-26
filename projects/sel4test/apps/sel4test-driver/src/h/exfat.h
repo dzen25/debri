@@ -138,6 +138,14 @@ struct ExfatFsckReport {
     uint32_t orphan_clusters;
     uint32_t freed_clusters;
     uint32_t bytes_per_cluster;
+    // Проверки целостности, добавленные 2026-11-26. До них fsck искал ровно
+    // ОДНО — висящие кластеры (утечку места), и молчал о том, что опаснее:
+    uint32_t cross_links;    // кластер достижим ДВАЖДЫ: два файла делят данные
+    uint32_t free_refs;      // запись каталога ссылается на СВОБОДНЫЙ кластер
+    uint32_t chain_mismatch; // длина цепочки FAT не совпала с длиной файла
+    // Строгая проверка метаданных при чтении (2026-11-26):
+    uint32_t bad_entries;     // запись разобрана, но поля не прошли проверку
+    uint32_t bad_entry_sets;  // набор записей не разобран вовсе (0x85 без 0xC0 и пр.)
     bool     complete;
 };
 bool exfat_fsck(EXFAT_Instance* fs, bool do_free, ExfatFsckReport* rep);
@@ -151,6 +159,9 @@ bool exfat_sync(EXFAT_Instance* fs);
 // issuse.txt №61 — каталог вырос. Драйвер печатает это ПОСЛЕ завершения
 // операции и сам снимает признак: exfat.cpp в консоль не пишет, у него нет
 // console_ep. Рост редок, поэтому строка не под LOG_*.
+// Наборы записей каталога, которые не удалось разобрать при последнем
+// обходе fsck. Обнуляется самим fsck перед обходом.
+extern uint32_t g_exfat_bad_entry_sets;
 extern bool     g_exfat_log_dir_grow;
 extern uint32_t g_exfat_log_dir_grow_clusters; // сколько кластеров стало у каталога
 extern bool     g_exfat_log_dir_grow_chain;    // true = каталог переведён на FAT-цепочку
@@ -173,6 +184,10 @@ void exfat_set_request_privileged(bool privileged);
 // из-за настоящего "диск полон". Драйвер печатает это словами: иначе
 // пользователь видел бы "не удалось записать" при 20% свободного места и
 // искал бы дефект ФС.
+// Место после удаления вернуть не удалось (см. exfat_delete_file): файла
+// уже нет, а кластеры остались занятыми. Не отказ операции, но и не норма
+// — лечится `fsck`, и человек должен об этом узнать.
+extern bool g_exfat_log_space_leak;
 extern bool g_exfat_log_reserve_hit;
 
 // --- Шаг 4 модели доступа: предел на процесс ---

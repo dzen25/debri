@@ -187,13 +187,3 @@ gdb build/images/sel4test-driver-image-arm-bcm2711
 | Плата должна быть уже запитана и пройти firmware boot до подключения OpenOCD | JTAG не заменяет serial на самых ранних стадиях (start4.elf/U-Boot) — подключаться только когда ARM-ядра уже стартовали |
 
 ---
-
-## Статус
-
-- [ ] Спаять/развести провода по таблице из §2
-- [x] Прописать `config.txt` (§3)
-- [x] Установить OpenOCD + GDB на Mac (§4)
-- [ ] Создать `ft232h-jtag.cfg` (§5)
-- [ ] Первый запуск OpenOCD — получить `tap found`
-- [ ] Параллельно поднять UART-терминал
-- [ ] Проверить gdb `target remote` + breakpoint

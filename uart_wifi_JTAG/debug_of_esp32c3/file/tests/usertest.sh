@@ -12,7 +12,11 @@
 # ПАРОЛИ берутся из USERTEST_PASS (по умолчанию testpass) и NEWPASS; в конце
 # /etc/users и /etc/acl удаляются, а шелл снимается с модели — иначе прогон
 # оставил бы на карте известный пароль root и запертый шелл.
-S="${PSYCH_CONSOLE_DIR:-$(dirname "$(readlink -f "$0")")}"
+# Журнал консоли (console.log) и fifo команд лежат НА УРОВЕНЬ ВЫШЕ: сами
+# тесты переехали в tests/ 2026-11-26, а мост bridge.py и power.sh остались
+# рядом с прошивкой шилда. Поэтому по умолчанию берём РОДИТЕЛЬСКИЙ каталог
+# скрипта, а не его собственный.
+S="${PSYCH_CONSOLE_DIR:-$(dirname "$(dirname "$(readlink -f "$0")")")}"
 P1="${USERTEST_PASS:-testpass}"
 P2="${USERTEST_NEWPASS:-newpass2}"
 
@@ -25,7 +29,7 @@ wait_prompt() {
     local n="${1:-60}" prev=-1 cur
     for _ in $(seq 1 "$n"); do
         cur=$(wc -c < "$S/console.log")
-        if [ "$cur" = "$prev" ] && tail -c 400 "$S/console.log" | grep -qa '/root>'; then return 0; fi
+        if [ "$cur" = "$prev" ] && tail -c 400 "$S/console.log" | grep -qa 'sandbox@'; then return 0; fi
         prev="$cur"; sleep 2
     done
     return 1

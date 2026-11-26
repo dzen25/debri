@@ -18,6 +18,21 @@ ROOT="${PSYCH_ROOT:-$(cd "$HERE/../../.." && pwd)}"
 IMAGE="${PSYCH_IMAGE:-$ROOT/build-rpi4/images/sel4test-driver-image-arm-bcm2711}"
 ELFLOADER="${PSYCH_ELFLOADER:-$ROOT/build-rpi4/elfloader/elfloader}"
 
+# ОБРАЗ И ELFLOADER ОБЯЗАНЫ БЫТЬ ИЗ ОДНОГО КАТАЛОГА СБОРКИ.
+# Переменных две, и задать по ошибке только одну очень легко: 2026-11-27 я
+# задал PSYCH_ELFLOADER на сборку с внесением отказов, а PSYCH_IMAGE остался
+# рабочим — залился бы РАБОЧИЙ образ, и проверка внесения отказов "ничего не
+# нашла" бы на образе, где их нет. Сверка путей стоит ровно одну строку.
+_img_root="$(cd "$(dirname "$IMAGE")/.." 2>/dev/null && pwd)"
+_elf_root="$(cd "$(dirname "$ELFLOADER")/.." 2>/dev/null && pwd)"
+if [ -n "$_img_root" ] && [ -n "$_elf_root" ] && [ "$_img_root" != "$_elf_root" ]; then
+    echo "[jtagload] ОСТАНОВ: образ и elfloader из РАЗНЫХ каталогов сборки:"
+    echo "[jtagload]     PSYCH_IMAGE      -> $IMAGE"
+    echo "[jtagload]     PSYCH_ELFLOADER  -> $ELFLOADER"
+    echo "[jtagload] Задайте обе переменные на один каталог (см. build_fault_image.sh)."
+    exit 1
+fi
+
 CARTO="${CARTO_HOST:-nikita@carto}"
 CARTO_DIR="${CARTO_DIR:-jtag}"            # относительно $HOME на carto
 REMOTE_IMAGE="${CARTO_DIR}/psych-ward-os.bin"
@@ -188,7 +203,20 @@ if [ "$DO_LOAD" = 1 ]; then
             echo "[jtagload]   загруженной ОС. Заведите её в U-Boot: ../../debug_of_esp32c3/file/power.sh uboot"
             echo "[jtagload]   (короткий off питание не отрезает — нужен off секунд на 12)."
         fi
-        echo "[jtagload]   cpu0 остаётся ОСТАНОВЛЕН, резюмнуть: $0 --resume"
+        # САМИ РЕЗЮМИМ. Оставленный остановленным cpu0 — не просто
+        # замороженная плата: 2026-11-27 выяснилось, что ПОСЛЕ этого
+        # перестаёт ловиться окно автозагрузки U-Boot (девять промахов
+        # подряд), плата грузится с карты и затирает залитый в ОЗУ образ по
+        # тому же адресу. Дальше измеряется чужой образ, и это худший исход
+        # из возможных. Информации halt здесь не несёт — заливка не
+        # состоялась по состоянию ПЛАТЫ, а не процессора.
+        if [ "${PSYCH_KEEP_HALTED:-0}" = 1 ]; then
+            echo "[jtagload]   cpu0 ОСТАВЛЕН остановленным (PSYCH_KEEP_HALTED=1), резюмнуть: $0 --resume"
+        else
+            echo "[jtagload]   резюмирую cpu0 сам (иначе перестанет ловиться окно U-Boot)"
+            ocd --marker "$MARKER" -c "targets $TARGET" -c "resume" -c "echo $MARKER" >/dev/null 2>&1 || true
+            HALTED=0
+        fi
         exit 1
     fi
 else
